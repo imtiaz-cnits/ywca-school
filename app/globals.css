@@ -82,7 +82,7 @@ body {
 @media print {
   @page {
     size: A4 portrait;
-    margin: 10mm;
+    margin: 10px !important;
   }
 
   body {
@@ -150,17 +150,16 @@ body {
     display: flex !important;
     flex-direction: column !important;
     justify-content: space-between !important;
-    min-height: calc(297mm - 20mm) !important;
+    min-height: 288mm !important;
     box-sizing: border-box !important;
   }
 
-  /* Explicit paginated A4 print sheets (10mm page margin => 277mm printable height; 1mm buffer avoids phantom blank pages) */
   .print-sheet {
     display: flex !important;
     flex-direction: column !important;
     width: 100% !important;
-    height: calc(297mm - 20mm - 1mm) !important;
-    max-height: calc(297mm - 20mm - 1mm) !important;
+    height: 288mm !important;
+    max-height: 288mm !important;
     box-sizing: border-box !important;
     overflow: hidden !important;
     page-break-after: always !important;
@@ -173,29 +172,6 @@ body {
   .print-sheet-last {
     page-break-after: auto !important;
     break-after: auto !important;
-  }
-
-  .print-table-fixed {
-    width: 100% !important;
-    table-layout: fixed !important;
-    border-collapse: collapse !important;
-  }
-
-  .print-row-fixed {
-    height: 5.5mm !important;
-    max-height: 5.5mm !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-  }
-
-  .print-row-fixed td {
-    white-space: nowrap !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    vertical-align: middle !important;
-    padding-top: 0 !important;
-    padding-bottom: 0 !important;
-    line-height: 5.2mm !important;
   }
 
   .print-footer-anchor {

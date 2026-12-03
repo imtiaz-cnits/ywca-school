@@ -31,11 +31,11 @@ interface PrintSheetChunk<T> {
   isLast: boolean;
 }
 
-const PRINT_FIRST_PAGE_FINAL_MAX = 32; // Page 1 when also final page (Header + Summary + Rows + Signature)
-const PRINT_FIRST_PAGE_MAX = 36;       // Page 1 when more pages follow (Header + Summary + Rows)
-const PRINT_NEXT_PAGE_MAX = 42;        // Continuation pages (Compact Header + Rows)
-const PRINT_LAST_PAGE_MAX = 38;        // Final continuation page (Compact Header + Rows + Signature)
-const PRINT_MIN_CARRYOVER_ROWS = 4;    // Move last few rows + signature to next page if room is tight
+const PRINT_FIRST_PAGE_FINAL_MAX = 42; // Page 1 when also final page (Header + Summary + Rows + Signatures)
+const PRINT_FIRST_PAGE_MAX = 46;       // Page 1 when more pages follow (Header + Summary + Rows)
+const PRINT_NEXT_PAGE_MAX = 54;        // Continuation pages (Table Header + Rows)
+const PRINT_LAST_PAGE_MAX = 50;        // Final continuation page (Table Header + Rows + Signatures)
+const PRINT_MIN_CARRYOVER_ROWS = 4;    // Move last few rows + signatures to next page if room is tight
 
 function paginatePrintRows<T>(rows: T[]): PrintSheetChunk<T>[] {
   if (rows.length === 0) {
@@ -333,242 +333,198 @@ export default function StaffAttendancePage() {
   };
 
   const printSheets = useMemo(() => paginatePrintRows(filteredReport), [filteredReport]);
-  const totalPrintPages = printSheets.length;
-  const printedTimestamp = useMemo(() => format(new Date(), 'dd/MM/yyyy hh:mm a'), [filteredReport, showPrintPreview]);
 
-  const renderPrintSheetContent = (sheet: PrintSheetChunk<any>, isPreview: boolean) => {
-    const colWidths = isRange
-      ? ['4.5%', '11%', '8.5%', '19%', '13.5%', '7.5%', '9.5%', '9.5%', '7.5%', '9.5%']
-      : ['5%', '9%', '23%', '16%', '8%', '10%', '10%', '9%', '10%'];
-
-    return (
-      <>
-        {/* Top Content Area */}
-        <div className="w-full shrink-0">
-          {sheet.isFirst ? (
-            <>
-              {/* Official YWCA Letterhead (Page 1 Only) */}
-              <div className="border-b-2 border-slate-900 pb-2 mb-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src="/logo.svg" alt="YWCA Logo" className="w-11 h-11 object-contain" />
-                    <div>
-                      <h1 className="text-[15px] font-black uppercase tracking-wide text-slate-950 leading-tight">
-                        Young Women&apos;s Christian Association (YWCA), Pabna
-                      </h1>
-                      <p className="text-[10px] text-slate-700 font-medium">
-                        Mission House, Dakshin Raghabpur, Pabna, Bangladesh
-                      </p>
-                      <p className="text-[9px] text-slate-600">
-                        Phone: 01717644822, 02588845479 • Email: ywca.pabna@yahoo.com
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="inline-block px-2 py-0.5 border border-slate-900 text-slate-950 text-[9px] font-bold uppercase tracking-wider rounded">
-                      Official Report
-                    </span>
-                    <p className="text-[8.5px] text-slate-500 font-mono mt-0.5">
-                      Printed: {printedTimestamp}
+  const renderPrintSheetContent = (sheet: PrintSheetChunk<any>, isPreview: boolean) => (
+    <>
+      <div className="w-full">
+        {sheet.isFirst && (
+          <>
+            {/* Official Header & Letterhead (Exact original design) */}
+            <div className="border-b-2 border-slate-900 pb-2 mb-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/logo.svg" alt="YWCA Logo" className="w-12 h-12 object-contain" />
+                  <div>
+                    <h1 className="text-lg font-black uppercase tracking-wide text-slate-950 leading-tight">
+                      Young Women&apos;s Christian Association (YWCA), Pabna
+                    </h1>
+                    <p className="text-[11px] text-slate-700 font-medium">
+                      Mission House, Dakshin Raghabpur, Pabna, Bangladesh
+                    </p>
+                    <p className="text-[9px] text-slate-600 mt-0.5">
+                      Phone: 01717644822, 02588845479 • Email: ywca.pabna@yahoo.com
                     </p>
                   </div>
                 </div>
-
-                <div className="mt-1.5 pt-1.5 border-t border-slate-300 flex items-center justify-between text-[10.5px]">
-                  <h2 className="font-extrabold uppercase tracking-wider text-slate-950">
-                    {isRange
-                      ? 'Teachers & Staff Attendance Register (Date Range)'
-                      : 'Daily Teachers & Staff Attendance Register'}
-                  </h2>
-                  <div className="text-slate-700">
-                    <span>
-                      Date: <strong className="text-slate-950">{displayDateText}</strong>
-                    </span>
-                    <span className="ml-3 font-mono text-[9.5px] text-slate-500">
-                      Page {sheet.pageNumber} of {totalPrintPages}
-                    </span>
-                  </div>
+                <div className="text-right">
+                  <span className="inline-block px-2 py-0.5 border border-slate-900 text-slate-950 text-[10px] font-bold uppercase tracking-wider rounded">
+                    Official Report
+                  </span>
+                  <p className="text-[9px] text-slate-500 font-mono mt-0.5">
+                    Printed: {format(new Date(), 'dd/MM/yyyy hh:mm a')}
+                  </p>
                 </div>
               </div>
 
-              {/* Executive Attendance Summary Strip (Page 1 Only) */}
-              <div className="mb-2">
-                <table className="w-full text-xs border border-slate-900 text-center border-collapse bg-white">
-                  <thead>
-                    <tr className="text-slate-950 font-bold uppercase text-[8.5px] tracking-wider border-b border-slate-900 bg-white">
-                      <th className="py-0.5 px-1 border-r border-slate-900">
-                        {isRange ? 'Total Records' : 'Total Staff'}
-                      </th>
-                      <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-emerald-800' : ''}`}>Present</th>
-                      <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-amber-800' : ''}`}>Late</th>
-                      <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-purple-800' : ''}`}>Under Review</th>
-                      <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-rose-800' : ''}`}>Absent</th>
-                      <th className="py-0.5 px-1 border-r border-slate-900">Excused</th>
-                      <th className={`py-0.5 px-1 ${isPreview ? 'text-indigo-950' : ''}`}>Attendance Rate</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr className="font-bold text-slate-950 text-[10.5px] bg-white">
-                      <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.total}</td>
-                      <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-emerald-700' : ''}`}>{displaySummary.present}</td>
-                      <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-amber-700' : ''}`}>{displaySummary.late}</td>
-                      <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-purple-700' : ''}`}>{displaySummary.underReview || 0}</td>
-                      <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-rose-700' : ''}`}>{displaySummary.absent}</td>
-                      <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-slate-600' : ''}`}>{displaySummary.excused}</td>
-                      <td className={`py-0.5 px-1 font-mono font-extrabold ${isPreview ? 'text-indigo-950' : ''}`}>
-                        {displaySummary.total > 0
-                          ? Math.round(((displaySummary.present + displaySummary.late) / displaySummary.total) * 100)
-                          : 0}%
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+              <div className="mt-1.5 pt-1.5 border-t border-slate-300 flex items-center justify-between text-xs">
+                <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-950">
+                  {isRange
+                    ? 'Teachers & Staff Attendance Register (Date Range)'
+                    : 'Daily Teachers & Staff Attendance Register'}
+                </h2>
+                <div className="text-[11px] text-slate-700">
+                  <span>Date: <strong className="text-slate-950">{displayDateText}</strong></span>
+                </div>
               </div>
-            </>
-          ) : (
-            /* Continuation Page Compact Header */
-            <div className="border-b border-slate-900 pb-1 mb-1.5 flex items-center justify-between text-[9.5px]">
-              <span className="font-extrabold uppercase tracking-wider text-slate-950">
-                YWCA, Pabna — Staff Attendance Register (Continued)
-              </span>
-              <span className="text-slate-700">
-                Date: <strong className="text-slate-950">{displayDateText}</strong>
-                <span className="ml-3 font-mono text-slate-500">
-                  Page {sheet.pageNumber} of {totalPrintPages}
-                </span>
-              </span>
             </div>
-          )}
 
-          {/* Fixed-Layout Compact Tabular Register (Repeats thead on every sheet) */}
-          <table className="print-table-fixed w-full text-left border border-slate-900 border-collapse bg-white table-fixed">
-            <colgroup>
-              {colWidths.map((w, i) => (
-                <col key={i} style={{ width: w }} />
-              ))}
-            </colgroup>
-            <thead>
-              <tr className="text-slate-950 font-bold uppercase text-[8.5px] tracking-wider border-b border-slate-900 bg-white h-[6.5mm]">
-                <th className="px-1 border-r border-slate-900 text-center">SL</th>
-                {isRange && (
-                  <th className="px-1 border-r border-slate-900 text-center">Date</th>
-                )}
-                <th className="px-1 border-r border-slate-900">Code</th>
-                <th className="px-1.5 border-r border-slate-900">Staff Name</th>
-                <th className="px-1.5 border-r border-slate-900">Designation</th>
-                <th className="px-1 border-r border-slate-900 text-center">Type</th>
-                <th className="px-1 border-r border-slate-900 text-center">In-Time</th>
-                <th className="px-1 border-r border-slate-900 text-center">Out-Time</th>
-                <th className="px-1 border-r border-slate-900 text-center">Leave</th>
-                <th className="px-1 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sheet.rows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={isRange ? 10 : 9}
-                    className="text-center py-6 text-slate-500 border border-slate-900 bg-white text-[10px]"
-                  >
-                    No staff records found for this period.
-                  </td>
-                </tr>
-              ) : (
-                sheet.rows.map((item, idx) => (
-                  <tr
-                    key={item.recordKey || `${item.employeeId}_${sheet.startIndex + idx}`}
-                    className="print-row-fixed h-[5.5mm] border-b border-slate-800 text-[9.5px] leading-none bg-white"
-                  >
-                    <td className="px-1 border-r border-slate-800 text-center font-mono whitespace-nowrap overflow-hidden text-ellipsis">
-                      {sheet.startIndex + idx + 1}
-                    </td>
-                    {isRange && (
-                      <td className="px-1 border-r border-slate-800 text-center font-mono whitespace-nowrap overflow-hidden text-ellipsis">
-                        {item.displayDate || item.date}
-                      </td>
-                    )}
-                    <td className="px-1 border-r border-slate-800 font-mono font-semibold whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.employeeCode}
-                    </td>
-                    <td className="px-1.5 border-r border-slate-800 font-bold text-slate-950 whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.name}
-                    </td>
-                    <td className="px-1.5 border-r border-slate-800 text-slate-800 whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.designation}
-                    </td>
-                    <td className="px-1 border-r border-slate-800 text-center text-[8.5px] font-semibold text-slate-600 uppercase whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.type}
-                    </td>
-                    <td className="px-1 border-r border-slate-800 text-center font-mono font-semibold whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.inTime || '-'}
-                    </td>
-                    <td className="px-1 border-r border-slate-800 text-center font-mono font-semibold whitespace-nowrap overflow-hidden text-ellipsis">
-                      {item.outTime || '-'}
-                    </td>
-                    <td className={`px-1 border-r border-slate-800 text-center font-semibold whitespace-nowrap overflow-hidden text-ellipsis ${isPreview ? 'text-purple-700' : ''}`}>
-                      {item.leaveType || '-'}
-                    </td>
-                    <td className="px-1 text-center font-bold text-[8.5px] uppercase whitespace-nowrap overflow-hidden text-ellipsis">
-                      <span
-                        className={`print-status-bw ${
-                          !isPreview
-                            ? 'text-black'
-                            : item.status === 'PRESENT'
-                              ? 'text-emerald-700'
-                              : item.status === 'LATE'
-                                ? 'text-amber-700'
-                                : item.status === 'UNDER_REVIEW'
-                                  ? 'text-purple-700'
-                                  : item.status === 'EXCUSED'
-                                    ? 'text-sky-700'
-                                    : 'text-rose-700'
-                        }`}
-                      >
-                        {item.status}
-                      </span>
+            {/* Executive Attendance Summary Strip (Exact original design) */}
+            <div className="mb-2">
+              <table className="w-full text-xs border border-slate-900 text-center border-collapse bg-white">
+                <thead>
+                  <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
+                    <th className="py-0.5 px-1 border-r border-slate-900">
+                      {isRange ? 'Total Records' : 'Total Staff'}
+                    </th>
+                    <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-emerald-800' : ''}`}>Present</th>
+                    <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-amber-800' : ''}`}>Late</th>
+                    <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-purple-800' : ''}`}>Under Review</th>
+                    <th className={`py-0.5 px-1 border-r border-slate-900 ${isPreview ? 'text-rose-800' : ''}`}>Absent</th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Excused</th>
+                    <th className={`py-0.5 px-1 ${isPreview ? 'text-indigo-950' : ''}`}>Attendance Rate</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="font-bold text-slate-950 text-[11px] bg-white">
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.total}</td>
+                    <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-emerald-700' : ''}`}>{displaySummary.present}</td>
+                    <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-amber-700' : ''}`}>{displaySummary.late}</td>
+                    <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-purple-700' : ''}`}>{displaySummary.underReview || 0}</td>
+                    <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-rose-700' : ''}`}>{displaySummary.absent}</td>
+                    <td className={`py-0.5 px-1 border-r border-slate-900 font-mono ${isPreview ? 'text-slate-600' : ''}`}>{displaySummary.excused}</td>
+                    <td className={`py-0.5 px-1 font-mono font-extrabold ${isPreview ? 'text-indigo-950' : ''}`}>
+                      {displaySummary.total > 0
+                        ? Math.round(((displaySummary.present + displaySummary.late) / displaySummary.total) * 100)
+                        : 0}%
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Bottom Anchor Area: Signature block pinned to exact bottom of final sheet */}
-        {sheet.isLast ? (
-          <div className="print-footer-anchor w-full mt-auto pt-10 shrink-0 break-inside-avoid">
-            <div className="flex items-end justify-between text-center text-xs">
-              <div className="w-44">
-                <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[10.5px]">
-                  Prepared By
-                </div>
-              </div>
-              <div className="w-44">
-                <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[10.5px]">
-                  Checked By
-                </div>
-              </div>
-              <div className="w-44">
-                <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[10.5px]">
-                  Approved By
-                </div>
-              </div>
+                </tbody>
+              </table>
             </div>
-            <div className="mt-2 flex items-center justify-between text-[8.5px] text-slate-500 font-mono">
-              <span>YWCA Nursery School, Pabna • Biometric Attendance System</span>
-              <span>Page {sheet.pageNumber} of {totalPrintPages}</span>
-            </div>
-          </div>
-        ) : (
-          <div className="w-full mt-auto pt-1 shrink-0 flex items-center justify-between text-[8.5px] text-slate-500 font-mono">
-            <span>YWCA Nursery School, Pabna • Continued on next page</span>
-            <span>Page {sheet.pageNumber} of {totalPrintPages}</span>
-          </div>
+          </>
         )}
-      </>
-    );
-  };
+
+        {/* Tabular Attendance Register (Exact original table width, columns & font sizes) */}
+        <table className="w-full text-left text-xs border border-slate-900 border-collapse bg-white">
+          <thead>
+            <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
+              <th className="py-1 px-1 border-r border-slate-900 text-center w-8">SL</th>
+              {isRange && (
+                <th className="py-1 px-1.5 border-r border-slate-900 whitespace-nowrap w-22">Date</th>
+              )}
+              <th className="py-1 px-1.5 border-r border-slate-900 w-18">Code</th>
+              <th className="py-1 px-2.5 border-r border-slate-900">Staff Name</th>
+              <th className="py-1 px-2 border-r border-slate-900">Designation</th>
+              <th className="py-1 px-1.5 border-r border-slate-900 text-center w-14">Type</th>
+              <th className="py-1 px-2 border-r border-slate-900 text-center w-20">In-Time</th>
+              <th className="py-1 px-2 border-r border-slate-900 text-center w-20">Out-Time</th>
+              <th className="py-1 px-2 border-r border-slate-900 text-center w-20">Leave Type</th>
+              <th className="py-1 px-2 text-center w-22">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sheet.rows.length === 0 ? (
+              <tr>
+                <td colSpan={isRange ? 10 : 9} className="text-center py-4 text-slate-500 border border-slate-900 bg-white">
+                  No staff records found for this period.
+                </td>
+              </tr>
+            ) : (
+              sheet.rows.map((item, idx) => (
+                <tr
+                  key={item.recordKey || `${item.employeeId}_${sheet.startIndex + idx}`}
+                  className="border-b border-slate-800 text-[10px] leading-tight bg-white"
+                >
+                  <td className="py-0.5 px-1 border-r border-slate-800 text-center font-mono text-[10px] whitespace-nowrap">
+                    {sheet.startIndex + idx + 1}
+                  </td>
+                  {isRange && (
+                    <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono text-[10px] whitespace-nowrap">
+                      {item.displayDate || item.date}
+                    </td>
+                  )}
+                  <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono font-semibold text-[10px] whitespace-nowrap">
+                    {item.employeeCode}
+                  </td>
+                  <td className="py-0.5 px-2.5 border-r border-slate-800 font-bold text-slate-950 whitespace-nowrap">
+                    {item.name}
+                  </td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-slate-800 whitespace-nowrap">
+                    {item.designation}
+                  </td>
+                  <td className="py-0.5 px-1.5 border-r border-slate-800 text-center text-[9px] font-semibold text-slate-600 uppercase whitespace-nowrap">
+                    {item.type}
+                  </td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-center font-mono font-semibold text-[10px] whitespace-nowrap">
+                    {item.inTime || '-'}
+                  </td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-center font-mono font-semibold text-[10px] whitespace-nowrap">
+                    {item.outTime || '-'}
+                  </td>
+                  <td className={`py-0.5 px-2 border-r border-slate-800 text-center font-semibold text-[10px] whitespace-nowrap ${isPreview ? 'text-purple-700' : ''}`}>
+                    {item.leaveType || '-'}
+                  </td>
+                  <td className="py-0.5 px-2 text-center font-bold text-[10px] uppercase whitespace-nowrap">
+                    <span
+                      className={`print-status-bw ${
+                        !isPreview
+                          ? 'text-black'
+                          : item.status === 'PRESENT'
+                            ? 'text-emerald-700'
+                            : item.status === 'LATE'
+                              ? 'text-amber-700'
+                              : item.status === 'UNDER_REVIEW'
+                                ? 'text-purple-700'
+                                : item.status === 'EXCUSED'
+                                  ? 'text-sky-700'
+                                  : 'text-rose-700'
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Signatures ONLY — pinned to exact bottom of the final page */}
+      {sheet.isLast && (
+        <div className="w-full print-footer-anchor mt-auto pt-4 pb-0 mb-0">
+          <div className="flex items-end justify-between text-center text-xs pb-0 mb-0">
+            <div className="w-48">
+              <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[11px]">
+                Prepared By
+              </div>
+            </div>
+            <div className="w-48">
+              <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[11px]">
+                Checked By
+              </div>
+            </div>
+            <div className="w-48">
+              <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[11px]">
+                Approved By
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div className="space-y-6 print:space-y-0 print:m-0 print:p-0 print:w-full">
@@ -1094,10 +1050,10 @@ export default function StaffAttendancePage() {
               <div className="flex items-center gap-2">
                 <Printer className="w-4 h-4 text-indigo-600" />
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                  Staff Attendance Sheet - A4 Print Preview
+                  Staff Attendance Sheet - Print Preview
                 </h3>
                 <span className="text-xs text-slate-500 font-mono">
-                  ({filteredReport.length} {isRange ? 'records' : 'staff'} • {totalPrintPages} {totalPrintPages === 1 ? 'A4 page' : 'A4 pages'})
+                  ({filteredReport.length} {isRange ? 'attendance records' : 'staff records'})
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -1112,17 +1068,17 @@ export default function StaffAttendancePage() {
                   className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md shadow-indigo-600/15 transition-all cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print Now (A4)
+                  Print Now
                 </button>
               </div>
             </div>
 
-            {/* Modal Body: Paginated A4 Sheets Preview */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-200/70 dark:bg-slate-950/70 space-y-6">
+            {/* Modal Body: A4 Paper Representation */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-100/60 dark:bg-slate-950/60 space-y-6">
               {printSheets.map((sheet) => (
                 <div
                   key={`preview-sheet-${sheet.pageNumber}`}
-                  className="mx-auto w-[210mm] max-w-full min-h-[297mm] bg-white text-slate-950 p-[10mm] rounded-lg shadow-lg border border-slate-300 text-xs font-sans flex flex-col box-border"
+                  className="max-w-4xl mx-auto min-h-[288mm] bg-white text-slate-950 p-6 sm:p-8 rounded-xl shadow-lg border border-slate-200 text-xs font-sans flex flex-col"
                 >
                   {renderPrintSheetContent(sheet, true)}
                 </div>
