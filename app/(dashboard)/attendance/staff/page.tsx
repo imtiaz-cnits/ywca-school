@@ -62,6 +62,9 @@ export default function StaffAttendancePage() {
 
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<any[]>([]);
+  const [isRange, setIsRange] = useState(false);
+  const [activeDaysCount, setActiveDaysCount] = useState(1);
+  const [employeeCount, setEmployeeCount] = useState(0);
   const [summary, setSummary] = useState({
     total: 0,
     present: 0,
@@ -96,6 +99,7 @@ export default function StaffAttendancePage() {
     currentPage,
     setCurrentPage,
     paginatedData: paginatedReport,
+    filteredData: filteredReport,
     totalEntries,
     totalPages,
     startIndex,
@@ -107,6 +111,9 @@ export default function StaffAttendancePage() {
       Boolean(
         item.name?.toLowerCase().includes(q) ||
         item.employeeCode?.toLowerCase().includes(q) ||
+        item.date?.toLowerCase().includes(q) ||
+        item.displayDate?.toLowerCase().includes(q) ||
+        item.dateDdMmYyyy?.toLowerCase().includes(q) ||
         item.designation?.toLowerCase().includes(q) ||
         item.type?.toLowerCase().includes(q) ||
         item.status?.toLowerCase().includes(q) ||
@@ -114,6 +121,19 @@ export default function StaffAttendancePage() {
         item.phone?.toLowerCase().includes(q)
       ),
   });
+
+  // Dynamically reflect filtered summary when searching (e.g. single staff across a month)
+  const displaySummary = useMemo(() => {
+    if (!searchTerm.trim()) return summary;
+    return {
+      total: filteredReport.length,
+      present: filteredReport.filter((r) => r.status === 'PRESENT').length,
+      late: filteredReport.filter((r) => r.status === 'LATE').length,
+      underReview: filteredReport.filter((r) => r.status === 'UNDER_REVIEW').length,
+      absent: filteredReport.filter((r) => r.status === 'ABSENT').length,
+      excused: filteredReport.filter((r) => r.status === 'EXCUSED').length,
+    };
+  }, [searchTerm, summary, filteredReport]);
 
   const fetchAttendance = useCallback(async () => {
     try {
@@ -127,6 +147,9 @@ export default function StaffAttendancePage() {
       const data = await res.json();
       if (data.success) {
         setReport(data.report || []);
+        setIsRange(Boolean(data.isRange));
+        setActiveDaysCount(typeof data.activeDaysCount === 'number' ? data.activeDaysCount : 1);
+        setEmployeeCount(typeof data.employeeCount === 'number' ? data.employeeCount : (data.report?.length || 0));
         setSummary(
           data.summary || {
             total: 0,
@@ -186,8 +209,8 @@ export default function StaffAttendancePage() {
     e.preventDefault();
     if (!selectedStaff) return;
 
-    // Determine target single date string
-    const targetDate = fromDate;
+    // Determine target single date string (row's specific date in multi-day range mode)
+    const targetDate = selectedStaff.date || fromDate;
 
     try {
       setSavingManual(true);
@@ -327,8 +350,15 @@ export default function StaffAttendancePage() {
         {/* Summary Badges Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-            <span className="text-[11px] text-slate-400 block font-medium">Total Employees</span>
-            <span className="text-xl font-bold text-slate-900 dark:text-white">{summary.total}</span>
+            <span className="text-[11px] text-slate-400 block font-medium">
+              {isRange ? 'Total Records' : 'Total Employees'}
+            </span>
+            <span className="text-xl font-bold text-slate-900 dark:text-white">{displaySummary.total}</span>
+            {isRange && (
+              <span className="block text-[10px] text-slate-400 mt-0.5 font-mono">
+                {activeDaysCount} {activeDaysCount === 1 ? 'Day' : 'Days'} • {employeeCount} Staff
+              </span>
+            )}
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
@@ -336,7 +366,7 @@ export default function StaffAttendancePage() {
               <UserCheck className="w-3.5 h-3.5" /> Present
             </span>
             <span className="text-xl font-bold text-emerald-700 dark:text-emerald-400">
-              {summary.present}
+              {displaySummary.present}
             </span>
           </div>
 
@@ -345,7 +375,7 @@ export default function StaffAttendancePage() {
               <Clock className="w-3.5 h-3.5" /> Late
             </span>
             <span className="text-xl font-bold text-amber-700 dark:text-amber-400">
-              {summary.late}
+              {displaySummary.late}
             </span>
           </div>
 
@@ -354,7 +384,7 @@ export default function StaffAttendancePage() {
               <AlertCircle className="w-3.5 h-3.5" /> Under Review
             </span>
             <span className="text-xl font-bold text-purple-700 dark:text-purple-400">
-              {summary.underReview || 0}
+              {displaySummary.underReview || 0}
             </span>
           </div>
 
@@ -363,15 +393,15 @@ export default function StaffAttendancePage() {
               <UserX className="w-3.5 h-3.5" /> Absent
             </span>
             <span className="text-xl font-bold text-rose-700 dark:text-rose-400">
-              {summary.absent}
+              {displaySummary.absent}
             </span>
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
             <span className="text-[11px] text-indigo-600 block font-medium">Attendance Rate</span>
             <span className="text-xl font-bold text-indigo-700 dark:text-indigo-400">
-              {summary.total > 0
-                ? Math.round(((summary.present + summary.late) / summary.total) * 100)
+              {displaySummary.total > 0
+                ? Math.round(((displaySummary.present + displaySummary.late) / displaySummary.total) * 100)
                 : 0}
               %
             </span>
@@ -401,13 +431,16 @@ export default function StaffAttendancePage() {
           pageSize={pageSize}
           onPageSizeChange={setPageSize}
           totalEntries={totalEntries}
-          searchPlaceholder="Search staff name, code, designation, status, leave type..."
+          searchPlaceholder="Search staff name, code, date, designation, status, leave type..."
         />
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border border-slate-200 dark:border-slate-800">
             <thead className="bg-slate-50 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-800 uppercase tracking-wider">
               <tr>
+                {isRange && (
+                  <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap">Date</th>
+                )}
                 <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800">Code</th>
                 <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800">Staff Name</th>
                 <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800">Designation</th>
@@ -423,14 +456,14 @@ export default function StaffAttendancePage() {
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-[14px]">
               {loading ? (
                 <tr>
-                  <td colSpan={10} className="text-center py-10 text-slate-400">
+                  <td colSpan={isRange ? 11 : 10} className="text-center py-10 text-slate-400">
                     <RefreshCw className="w-4 h-4 animate-spin inline mr-2 text-indigo-600" />
                     Loading staff attendance...
                   </td>
                 </tr>
               ) : paginatedReport.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="text-center py-10 text-slate-400">
+                  <td colSpan={isRange ? 11 : 10} className="text-center py-10 text-slate-400">
                     {searchTerm ? 'No matching staff attendance records found.' : 'No staff records found for selected criteria.'}
                   </td>
                 </tr>
@@ -444,7 +477,15 @@ export default function StaffAttendancePage() {
                   const isUnderReview = item.status === 'UNDER_REVIEW';
 
                   return (
-                    <tr key={item.employeeId} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
+                    <tr
+                      key={item.recordKey || `${item.employeeId}_${item.date || 'single'}`}
+                      className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors"
+                    >
+                      {isRange && (
+                        <td className="px-3 py-2.5 font-mono text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap border-r border-slate-200 dark:border-slate-800">
+                          {item.displayDate || item.date}
+                        </td>
+                      )}
                       <td className="px-3 py-2.5 font-mono font-medium text-indigo-600 dark:text-indigo-400 border-r border-slate-200 dark:border-slate-800">
                         {item.employeeCode}
                       </td>
@@ -575,7 +616,7 @@ export default function StaffAttendancePage() {
                 </div>
                 <div className="flex items-center justify-between text-slate-500 mt-1 text-[11px]">
                   <span>{selectedStaff.designation}</span>
-                  <span>Date: {displayDateText}</span>
+                  <span>Date: {selectedStaff.displayDate || displayDateText}</span>
                 </div>
               </div>
 
@@ -741,7 +782,7 @@ export default function StaffAttendancePage() {
                   Staff Attendance Sheet - Print Preview
                 </h3>
                 <span className="text-xs text-slate-500 font-mono">
-                  ({report.length} staff records)
+                  ({filteredReport.length} {isRange ? 'attendance records' : 'staff records'})
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -794,7 +835,9 @@ export default function StaffAttendancePage() {
 
                   <div className="mt-2 pt-2 border-t border-slate-300 flex items-center justify-between text-xs">
                     <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-950">
-                      DAILY TEACHERS & STAFF ATTENDANCE REGISTER
+                      {isRange
+                        ? 'TEACHERS & STAFF ATTENDANCE REGISTER (DATE RANGE)'
+                        : 'DAILY TEACHERS & STAFF ATTENDANCE REGISTER'}
                     </h2>
                     <div className="text-[11px] text-slate-700">
                       <span>Date: <strong className="text-slate-950">{displayDateText}</strong></span>
@@ -807,7 +850,9 @@ export default function StaffAttendancePage() {
                   <table className="w-full text-xs border border-slate-900 text-center border-collapse bg-white">
                     <thead>
                       <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
-                        <th className="py-1 px-1 border-r border-slate-900">Total Staff</th>
+                        <th className="py-1 px-1 border-r border-slate-900">
+                          {isRange ? 'Total Records' : 'Total Staff'}
+                        </th>
                         <th className="py-1 px-1 border-r border-slate-900 text-emerald-800">Present</th>
                         <th className="py-1 px-1 border-r border-slate-900 text-amber-800">Late</th>
                         <th className="py-1 px-1 border-r border-slate-900 text-purple-800">Under Review</th>
@@ -818,15 +863,15 @@ export default function StaffAttendancePage() {
                     </thead>
                     <tbody>
                       <tr className="font-bold text-slate-950 text-[11px] bg-white">
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono">{summary.total}</td>
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-emerald-700">{summary.present}</td>
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-amber-700">{summary.late}</td>
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-purple-700">{summary.underReview || 0}</td>
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-rose-700">{summary.absent}</td>
-                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-slate-600">{summary.excused}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono">{displaySummary.total}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-emerald-700">{displaySummary.present}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-amber-700">{displaySummary.late}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-purple-700">{displaySummary.underReview || 0}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-rose-700">{displaySummary.absent}</td>
+                        <td className="py-1 px-1 border-r border-slate-900 font-mono text-slate-600">{displaySummary.excused}</td>
                         <td className="py-1 px-1 font-mono text-indigo-950 font-extrabold">
-                          {summary.total > 0
-                            ? Math.round(((summary.present + summary.late) / summary.total) * 100)
+                          {displaySummary.total > 0
+                            ? Math.round(((displaySummary.present + displaySummary.late) / displaySummary.total) * 100)
                             : 0}%
                         </td>
                       </tr>
@@ -839,6 +884,9 @@ export default function StaffAttendancePage() {
                   <thead>
                     <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
                       <th className="py-1.5 px-1 border-r border-slate-900 text-center w-8">SL</th>
+                      {isRange && (
+                        <th className="py-1.5 px-1.5 border-r border-slate-900 whitespace-nowrap w-22">Date</th>
+                      )}
                       <th className="py-1.5 px-1.5 border-r border-slate-900 w-18">Code</th>
                       <th className="py-1.5 px-2.5 border-r border-slate-900">Staff Name</th>
                       <th className="py-1.5 px-2 border-r border-slate-900">Designation</th>
@@ -850,18 +898,26 @@ export default function StaffAttendancePage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {report.length === 0 ? (
+                    {filteredReport.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="text-center py-4 text-slate-500 border border-slate-900 bg-white">
-                          No staff records found for this date.
+                        <td colSpan={isRange ? 10 : 9} className="text-center py-4 text-slate-500 border border-slate-900 bg-white">
+                          No staff records found for this period.
                         </td>
                       </tr>
                     ) : (
-                      report.map((item, idx) => (
-                        <tr key={item.employeeId} className="border-b border-slate-800 text-[10px] leading-tight bg-white">
+                      filteredReport.map((item, idx) => (
+                        <tr
+                          key={item.recordKey || `${item.employeeId}_${idx}`}
+                          className="border-b border-slate-800 text-[10px] leading-tight bg-white"
+                        >
                           <td className="py-1 px-1 border-r border-slate-800 text-center font-mono text-[10px]">
                             {idx + 1}
                           </td>
+                          {isRange && (
+                            <td className="py-1 px-1.5 border-r border-slate-800 font-mono text-[10px] whitespace-nowrap">
+                              {item.displayDate || item.date}
+                            </td>
+                          )}
                           <td className="py-1 px-1.5 border-r border-slate-800 font-mono font-semibold text-[10px]">
                             {item.employeeCode}
                           </td>
@@ -968,7 +1024,9 @@ export default function StaffAttendancePage() {
 
             <div className="mt-1.5 pt-1.5 border-t border-slate-300 flex items-center justify-between text-xs">
               <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-950">
-                Daily Teachers & Staff Attendance Register
+                {isRange
+                  ? 'Teachers & Staff Attendance Register (Date Range)'
+                  : 'Daily Teachers & Staff Attendance Register'}
               </h2>
               <div className="text-[11px] text-slate-700">
                 <span>Date: <strong className="text-slate-950">{displayDateText}</strong></span>
@@ -981,7 +1039,9 @@ export default function StaffAttendancePage() {
             <table className="w-full text-xs border border-slate-900 text-center border-collapse bg-white">
               <thead>
                 <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
-                  <th className="py-0.5 px-1 border-r border-slate-900">Total Staff</th>
+                  <th className="py-0.5 px-1 border-r border-slate-900">
+                    {isRange ? 'Total Records' : 'Total Staff'}
+                  </th>
                   <th className="py-0.5 px-1 border-r border-slate-900">Present</th>
                   <th className="py-0.5 px-1 border-r border-slate-900">Late</th>
                   <th className="py-0.5 px-1 border-r border-slate-900">Under Review</th>
@@ -992,15 +1052,15 @@ export default function StaffAttendancePage() {
               </thead>
               <tbody>
                 <tr className="font-bold text-slate-950 text-[11px] bg-white">
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.total}</td>
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.present}</td>
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.late}</td>
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.underReview || 0}</td>
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.absent}</td>
-                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{summary.excused}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.total}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.present}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.late}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.underReview || 0}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.absent}</td>
+                  <td className="py-0.5 px-1 border-r border-slate-900 font-mono">{displaySummary.excused}</td>
                   <td className="py-0.5 px-1 font-mono font-extrabold">
-                    {summary.total > 0
-                      ? Math.round(((summary.present + summary.late) / summary.total) * 100)
+                    {displaySummary.total > 0
+                      ? Math.round(((displaySummary.present + displaySummary.late) / displaySummary.total) * 100)
                       : 0}%
                   </td>
                 </tr>
@@ -1013,6 +1073,9 @@ export default function StaffAttendancePage() {
             <thead>
               <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
                 <th className="py-1 px-1 border-r border-slate-900 text-center w-8">SL</th>
+                {isRange && (
+                  <th className="py-1 px-1.5 border-r border-slate-900 whitespace-nowrap w-22">Date</th>
+                )}
                 <th className="py-1 px-1.5 border-r border-slate-900 w-18">Code</th>
                 <th className="py-1 px-2.5 border-r border-slate-900">Staff Name</th>
                 <th className="py-1 px-2 border-r border-slate-900">Designation</th>
@@ -1024,18 +1087,26 @@ export default function StaffAttendancePage() {
               </tr>
             </thead>
             <tbody>
-              {report.length === 0 ? (
+              {filteredReport.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="text-center py-4 text-slate-500 border border-slate-900 bg-white">
-                    No staff records found for this date.
+                  <td colSpan={isRange ? 10 : 9} className="text-center py-4 text-slate-500 border border-slate-900 bg-white">
+                    No staff records found for this period.
                   </td>
                 </tr>
               ) : (
-                report.map((item, idx) => (
-                  <tr key={item.employeeId} className="border-b border-slate-800 text-[10px] leading-tight bg-white">
+                filteredReport.map((item, idx) => (
+                  <tr
+                    key={item.recordKey || `${item.employeeId}_${idx}`}
+                    className="border-b border-slate-800 text-[10px] leading-tight bg-white"
+                  >
                     <td className="py-0.5 px-1 border-r border-slate-800 text-center font-mono text-[10px]">
                       {idx + 1}
                     </td>
+                    {isRange && (
+                      <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono text-[10px] whitespace-nowrap">
+                        {item.displayDate || item.date}
+                      </td>
+                    )}
                     <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono font-semibold text-[10px]">
                       {item.employeeCode}
                     </td>
