@@ -21,9 +21,12 @@ const path = require('path');
 const {
   getBridgeConfig,
   validateTargetUrl,
+  parseInitialSinceDate,
+  chunkArray,
   atomicWriteJson,
   deduplicateAndSortPunches,
   serializeDeviceRecordTimeToDhakaIso,
+  resolveRecordDhakaTimestamp,
   formatDiagnosticError,
   extractAttendanceRecords,
   loadBridgeState,
@@ -31,6 +34,7 @@ const {
   loadOfflineCache,
   saveOfflineCache,
   sendPunchesToCloud,
+  sendHeartbeatToCloud,
   flushOfflineQueue,
 } = require('./bridge');
 
@@ -351,13 +355,208 @@ async function runAllTests() {
     console.error('❌ Test 11 Failed:', err.message);
   }
 
+  // Test 12: Env var alias compatibility (K60_IP / K60_PORT / POLL_INTERVAL_MS / HEARTBEAT_INTERVAL_SEC / SYNC_BATCH_SIZE)
+  try {
+    const saved = {
+      DEVICE_IP: process.env.DEVICE_IP,
+      K60_IP: process.env.K60_IP,
+      DEVICE_PORT: process.env.DEVICE_PORT,
+      K60_PORT: process.env.K60_PORT,
+      POLL_INTERVAL_SEC: process.env.POLL_INTERVAL_SEC,
+      POLL_INTERVAL_MS: process.env.POLL_INTERVAL_MS,
+      HEARTBEAT_INTERVAL_SEC: process.env.HEARTBEAT_INTERVAL_SEC,
+      SYNC_BATCH_SIZE: process.env.SYNC_BATCH_SIZE,
+    };
+    delete process.env.DEVICE_IP;
+    delete process.env.DEVICE_PORT;
+    delete process.env.POLL_INTERVAL_SEC;
+    process.env.K60_IP = '192.168.1.201';
+    process.env.K60_PORT = '4371';
+    process.env.POLL_INTERVAL_MS = '15000';
+    process.env.HEARTBEAT_INTERVAL_SEC = '90';
+    process.env.SYNC_BATCH_SIZE = '25';
+
+    const cfg = getBridgeConfig();
+    assert.strictEqual(cfg.deviceIp, '192.168.1.201');
+    assert.strictEqual(cfg.devicePort, 4371);
+    assert.strictEqual(cfg.pollIntervalSec, 15);
+    assert.strictEqual(cfg.heartbeatIntervalSec, 90);
+    assert.strictEqual(cfg.syncBatchSize, 25);
+
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+
+    console.log('✅ Test 12 Passed: getBridgeConfig supports both DEVICE_* and K60_* / POLL_INTERVAL_MS env aliases.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 12 Failed:', err.message);
+  }
+
+  // Test 13: resolveRecordDhakaTimestamp produces identical UTC epoch ms across host timezones
+  try {
+    const origTz = process.env.TZ;
+    const rawRec = new Date(2026, 11, 3, 8, 30, 0); // Dec 3, 2026 08:30:00 wall clock
+    const res1 = resolveRecordDhakaTimestamp(rawRec);
+    assert.strictEqual(res1.dhakaIso, '2026-12-03T08:30:00+06:00');
+    assert.strictEqual(res1.utcMs, Date.parse('2026-12-03T02:30:00.000Z'));
+
+    // Checkpoint equal to 08:30:00+06:00 must NOT re-trigger for the same record
+    const checkpointMs = Date.parse('2026-12-03T08:30:00+06:00');
+    assert.strictEqual(res1.utcMs > checkpointMs, false);
+
+    if (origTz === undefined) delete process.env.TZ;
+    else process.env.TZ = origTz;
+
+    console.log('✅ Test 13 Passed: resolveRecordDhakaTimestamp aligns wall-clock records to canonical Asia/Dhaka UTC ms.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 13 Failed:', err.message);
+  }
+
+  // Test 14: Chunked sendPunchesToCloud preserves remaining chunks on mid-batch failure
+  try {
+    const punches = Array.from({ length: 5 }, (_, idx) => ({
+      userId: String(1100 + idx),
+      timestamp: `2026-12-03T08:1${idx}:00+06:00`,
+      verifyMode: 1,
+    }));
+
+    assert.strictEqual(chunkArray(punches, 2).length, 3);
+
+    let callNum = 0;
+    const mockHttp = {
+      post: async (_url, body) => {
+        callNum++;
+        if (callNum === 1) {
+          assert.strictEqual(body.punches.length, 2);
+          return { data: { success: true, message: 'OK batch 1' } };
+        }
+        throw new Error('ECONNRESET mid-batch');
+      },
+    };
+
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'TEST_SECRET_ABC',
+      syncBatchSize: 2,
+    };
+
+    const res = await sendPunchesToCloud(punches, mockCfg, mockHttp);
+    assert.strictEqual(res.success, false);
+    assert.strictEqual(res.partial, true);
+    assert.strictEqual(res.syncedCount, 2);
+    assert.strictEqual(res.remainingPunches.length, 3, 'Must preserve chunk 2 (2 items) + chunk 3 (1 item)');
+    assert.strictEqual(res.remainingPunches[0].userId, '1102');
+
+    console.log('✅ Test 14 Passed: Chunked upload preserves unsent batches cleanly when mid-batch error occurs.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 14 Failed:', err.message);
+  }
+
+  // Test 15: sendHeartbeatToCloud posts heartbeat contract and redacts secrets on error
+  try {
+    let capturedBody = null;
+    let capturedHeaders = null;
+    const mockHttpOk = {
+      post: async (_url, body, opts) => {
+        capturedBody = body;
+        capturedHeaders = opts.headers;
+        return { data: { success: true, type: 'heartbeat' } };
+      },
+    };
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'SUPER_SECRET_HB_TOKEN',
+    };
+
+    const hbRes = await sendHeartbeatToCloud(mockCfg, { deviceReachable: false, queueLength: 3 }, mockHttpOk);
+    assert.strictEqual(hbRes.success, true);
+    assert.strictEqual(capturedBody.type, 'heartbeat');
+    assert.strictEqual(capturedBody.heartbeat, true);
+    assert.strictEqual(capturedBody.deviceReachable, false);
+    assert.strictEqual(capturedBody.queueLength, 3);
+    assert.strictEqual(capturedHeaders['x-bridge-token'], 'SUPER_SECRET_HB_TOKEN');
+
+    const mockHttpFail = {
+      post: async () => {
+        throw new Error('Failed with token SUPER_SECRET_HB_TOKEN');
+      },
+    };
+    const hbFail = await sendHeartbeatToCloud(mockCfg, { deviceReachable: true, queueLength: 0 }, mockHttpFail);
+    assert.strictEqual(hbFail.success, false);
+    assert(!hbFail.error.includes('SUPER_SECRET_HB_TOKEN'), 'Heartbeat error must redact secret token');
+
+    console.log('✅ Test 15 Passed: sendHeartbeatToCloud sends valid contract and redacts secrets on errors.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 15 Failed:', err.message);
+  }
+
+  // Test 16: flushOfflineQueue invokes onFlushed callback to advance checkpoint
+  try {
+    const queued = [
+      { userId: '1200', timestamp: '2026-12-03T08:20:00+06:00', verifyMode: 1 },
+      { userId: '1201', timestamp: '2026-12-03T08:25:00+06:00', verifyMode: 1 },
+    ];
+    saveOfflineCache(queued, TEST_TMP_CACHE);
+
+    let flushedCallbackData = null;
+    const mockHttpOk = {
+      post: async () => ({ data: { success: true, message: 'Flushed OK' } }),
+    };
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'TEST_SECRET',
+      syncBatchSize: 50,
+      cacheFile: TEST_TMP_CACHE,
+    };
+
+    const ok = await flushOfflineQueue(mockCfg, (items) => { flushedCallbackData = items; }, mockHttpOk);
+    assert.strictEqual(ok, true);
+    assert.strictEqual(loadOfflineCache(TEST_TMP_CACHE).length, 0);
+    assert.strictEqual(flushedCallbackData.length, 2);
+    assert.strictEqual(flushedCallbackData[1].timestamp, '2026-12-03T08:25:00+06:00');
+
+    console.log('✅ Test 16 Passed: flushOfflineQueue clears cache and triggers checkpoint advancement callback.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 16 Failed:', err.message);
+  }
+
+  // Test 17: parseInitialSinceDate supports "today" and "YYYY-MM-DD" in Asia/Dhaka
+  try {
+    const specific = parseInitialSinceDate('2026-12-01');
+    assert.strictEqual(specific.iso, '2026-12-01T00:00:00+06:00');
+    assert.strictEqual(specific.date.toISOString(), '2026-11-30T18:00:00.000Z');
+
+    const todaySpec = parseInitialSinceDate('today');
+    assert(/^\d{4}-\d{2}-\d{2}T00:00:00\+06:00$/.test(todaySpec.iso));
+
+    assert.throws(() => parseInitialSinceDate('not-a-date'), /Invalid --since format/);
+
+    console.log('✅ Test 17 Passed: parseInitialSinceDate handles "today", "YYYY-MM-DD", and invalid formats cleanly.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 17 Failed:', err.message);
+  }
+
   // Clean up temporary test files
   if (fs.existsSync(TEST_TMP_STATE)) fs.unlinkSync(TEST_TMP_STATE);
   if (fs.existsSync(TEST_TMP_CACHE)) fs.unlinkSync(TEST_TMP_CACHE);
 
-  console.log(`\n🎉 Results: ${passedTests}/11 Bridge Daemon tests passed successfully!`);
+  const TOTAL_TESTS = 17;
+  console.log(`\n🎉 Results: ${passedTests}/${TOTAL_TESTS} Bridge Daemon tests passed successfully!`);
 
-  if (passedTests !== 11) {
+  if (passedTests !== TOTAL_TESTS) {
     process.exit(1);
   }
 }

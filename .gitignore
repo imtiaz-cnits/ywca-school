@@ -38,10 +38,13 @@ scripts/zkteco-bridge/node_modules/
 scripts/zkteco-bridge/bridge_state.json
 scripts/zkteco-bridge/offline_punches.json
 scripts/zkteco-bridge/backups/
+scripts/zkteco-bridge/logs/
+scripts/zkteco-bridge/dist/
 backups/
 test_mock_backups/
 offline_punches.json
 scratch/
+ywca_school_db.sql
 
 
 

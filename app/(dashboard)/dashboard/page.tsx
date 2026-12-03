@@ -63,9 +63,23 @@ export default function DashboardPage() {
             <span className="text-xs bg-white/20 px-2.5 py-0.5 rounded-full font-medium backdrop-blur-sm">
               Session: {stats?.currentSession || '2025'}
             </span>
-            <span className="text-xs bg-emerald-400/20 text-emerald-200 px-2.5 py-0.5 rounded-full font-medium">
-              Biometric Engine: Active
-            </span>
+            <Link
+              href="/settings/biometric"
+              className={`text-xs px-2.5 py-0.5 rounded-full font-medium transition-colors ${
+                stats?.biometricDevice?.health === 'ONLINE'
+                  ? 'bg-emerald-400/25 text-emerald-100'
+                  : stats?.biometricDevice?.health === 'DEVICE_OFFLINE'
+                    ? 'bg-amber-400/25 text-amber-100'
+                    : 'bg-white/15 text-indigo-100'
+              }`}
+            >
+              K60 Bridge:{' '}
+              {stats?.biometricDevice?.health === 'ONLINE'
+                ? 'Live Online'
+                : stats?.biometricDevice?.health === 'DEVICE_OFFLINE'
+                  ? 'K60 LAN Offline'
+                  : 'Waiting / Offline'}
+            </Link>
           </div>
           <h1 className="text-xl sm:text-3xl font-bold tracking-tight">
             YWCA Nursery School Dashboard
@@ -286,17 +300,25 @@ export default function DashboardPage() {
                     <div className="w-7 h-7 rounded-lg bg-indigo-100 dark:bg-indigo-950/50 text-indigo-600 flex items-center justify-center font-semibold text-[11px]">
                       ZK
                     </div>
-                    <div>
-                      <p className="font-semibold text-slate-800 dark:text-slate-200">
-                        User ID: {punch.biometricUserId}
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                        {punch.personName || `User ID: ${punch.biometricUserId}`}
                       </p>
-                      <p className="text-[10px] text-slate-400">
-                        {format(new Date(punch.punchTime), 'hh:mm:ss a')}
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        ID: {punch.biometricUserId} • {punch.formattedTime12h || format(new Date(punch.punchTime), 'hh:mm:ss a')}
                       </p>
                     </div>
                   </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 font-medium">
-                    Verified
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-md font-medium shrink-0 ${
+                      punch.personType === 'QUARANTINED'
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        : punch.processed
+                          ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {punch.personType === 'QUARANTINED' ? 'Test ID' : punch.processed ? 'Verified' : 'Unmapped'}
                   </span>
                 </div>
               ))

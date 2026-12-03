@@ -1,32 +1,105 @@
 /**
- * YWCA Nursery School - ZKTeco K60 Biometric Sync Bridge Agent
- * 
- * Runs on a school desktop/PC connected to the same LAN / WiFi as the physical ZKTeco device.
- * Polls the device for new attendance punches and securely syncs them to the Next.js API.
- * 
+ * YWCA Nursery School - ZKTeco K60 Biometric Sync Bridge Agent (v2.0)
+ *
+ * Runs on a school Windows PC connected to the same LAN / WiFi as the physical ZKTeco K60 device.
+ * Polls the device for new attendance punches and securely syncs them to the Next.js Cloud API.
+ *
  * Production & Safety Guarantees:
  * 1. Persistent State (bridge_state.json): Tracks last processed punch time across reboots
- *    using crash-safe atomic file replacement.
+ *    using crash-safe atomic file replacement and timezone-independent Asia/Dhaka (+06:00) timestamps.
  * 2. In-Loop Offline Queue Auto-Flush (offline_punches.json): Retries queued punches automatically
- *    during recurring poll cycles, preserves partial failures, and maintains strict chronological order.
- * 3. Explicit External Endpoint Approval: Restricts to localhost by default; blocks non-localhost
- *    URLs unless ALLOW_EXTERNAL_API=true is explicitly configured. Never silently falls back to production.
- * 4. Fail-Safe Authentication: Requires BIOMETRIC_SYNC_SECRET from environment/.env.
- * 5. Type-Safe Payloads: Guarantees verifyMode is always an integer.
- * 6. Concurrency Guard: Prevents overlapping polling cycles on port 4370.
+ *    during recurring poll cycles, advances checkpoint on flush, preserves partial failures,
+ *    and maintains strict chronological order.
+ * 3. Chunked Batch Uploads: Splits large backlogs into manageable batches (default 50/request)
+ *    to avoid HTTP timeouts on school broadband links.
+ * 4. Cloud Heartbeat & LAN Health Monitoring: Reports bridge online status and K60 LAN reachability
+ *    periodically so the cloud dashboard always knows whether the PC and device are healthy.
+ * 5. Explicit External Endpoint Approval: Restricts to localhost by default; blocks non-localhost
+ *    URLs unless ALLOW_EXTERNAL_API=true is explicitly configured.
+ * 6. Fail-Safe Authentication: Requires BIOMETRIC_SYNC_SECRET from environment/.env (never prints secrets).
+ * 7. Daily Rotating File Logs (logs/bridge-YYYY-MM-DD.log) & Graceful Shutdown (SIGINT/SIGTERM).
  */
 
 const path = require('path');
-// Load .env from project root or local directory
-require('dotenv').config({ path: path.join(__dirname, '../../.env') });
+const os = require('os');
+// Priority: Shell env > local scripts/zkteco-bridge/.env > parent repo ../../.env
 require('dotenv').config({ path: path.join(__dirname, '.env') });
+require('dotenv').config({ path: path.join(__dirname, '../../.env') });
 
 const ZKLib = require('node-zklib');
 const axios = require('axios');
 const fs = require('fs');
 
+const BRIDGE_VERSION = '2.0.0';
 const STATE_FILE = path.join(__dirname, 'bridge_state.json');
 const CACHE_FILE = path.join(__dirname, 'offline_punches.json');
+const LOGS_DIR = path.join(__dirname, 'logs');
+const LOG_RETENTION_DAYS = 14;
+
+/**
+ * Formats a Date into Asia/Dhaka (+06:00) string for readable logs regardless of PC timezone.
+ */
+function formatDhakaLogTimestamp(date = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Dhaka',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second} +06:00`;
+  } catch {
+    return date.toISOString();
+  }
+}
+
+function getDhakaDateOnly(date = new Date()) {
+  return formatDhakaLogTimestamp(date).slice(0, 10);
+}
+
+let fileLoggingEnabled = false;
+
+function pruneOldLogs(logsDir = LOGS_DIR, keepDays = LOG_RETENTION_DAYS) {
+  try {
+    if (!fs.existsSync(logsDir)) return;
+    const cutoffMs = Date.now() - keepDays * 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(logsDir)) {
+      if (!name.startsWith('bridge-') || !name.endsWith('.log')) continue;
+      const fullPath = path.join(logsDir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < cutoffMs) fs.unlinkSync(fullPath);
+      } catch {}
+    }
+  } catch {}
+}
+
+function writeLogLine(level, message) {
+  const stamp = formatDhakaLogTimestamp(new Date());
+  const line = `[${stamp}] [${level}] ${message}`;
+  if (level === 'ERROR') {
+    console.error(line);
+  } else if (level === 'WARN') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+
+  if (!fileLoggingEnabled) return;
+  try {
+    if (!fs.existsSync(LOGS_DIR)) {
+      fs.mkdirSync(LOGS_DIR, { recursive: true });
+    }
+    const logFile = path.join(LOGS_DIR, `bridge-${getDhakaDateOnly()}.log`);
+    fs.appendFileSync(logFile, `${line}\n`, 'utf8');
+  } catch {}
+}
 
 /**
  * Validates target API endpoint.
@@ -55,7 +128,39 @@ function validateTargetUrl(rawUrl, allowExternal = false) {
 }
 
 /**
- * Validates and returns the active configuration
+ * Parses an optional --since / INITIAL_SYNC_SINCE value ("today" or "YYYY-MM-DD")
+ * into an Asia/Dhaka start-of-day ISO string and Date.
+ */
+function parseInitialSinceDate(sinceRaw) {
+  if (!sinceRaw || typeof sinceRaw !== 'string') return null;
+  const val = sinceRaw.trim().toLowerCase();
+  if (!val) return null;
+
+  if (val === 'today') {
+    const todayDhaka = getDhakaDateOnly(new Date());
+    const iso = `${todayDhaka}T00:00:00+06:00`;
+    return { iso, date: new Date(iso) };
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+    const iso = `${val}T00:00:00+06:00`;
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) {
+      throw new Error(`Invalid --since date: "${sinceRaw}"`);
+    }
+    return { iso, date: d };
+  }
+
+  const parsed = new Date(sinceRaw.trim());
+  if (isNaN(parsed.getTime())) {
+    throw new Error(`Invalid --since format: "${sinceRaw}". Use "today" or "YYYY-MM-DD".`);
+  }
+  return { iso: parsed.toISOString(), date: parsed };
+}
+
+/**
+ * Validates and returns the active configuration.
+ * Supports both DEVICE_IP/K60_IP, DEVICE_PORT/K60_PORT, and POLL_INTERVAL_SEC/POLL_INTERVAL_MS.
  */
 function getBridgeConfig() {
   const secret = process.env.BIOMETRIC_SYNC_SECRET || process.env.BRIDGE_SECRET_TOKEN;
@@ -75,7 +180,7 @@ function getBridgeConfig() {
         const appUrl = new URL(process.env.NEXT_PUBLIC_APP_URL);
         const host = appUrl.hostname.toLowerCase();
         if (host === 'localhost' || host === '127.0.0.1' || allowExternal) {
-          rawEndpoint = `${process.env.NEXT_PUBLIC_APP_URL}/api/attendance/sync`;
+          rawEndpoint = `${process.env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, '')}/api/attendance/sync`;
         }
       } catch {}
     }
@@ -83,16 +188,45 @@ function getBridgeConfig() {
 
   const validatedUrl = validateTargetUrl(rawEndpoint || 'http://localhost:3000/api/attendance/sync', allowExternal);
 
+  const deviceIp = (process.env.DEVICE_IP || process.env.K60_IP || '192.168.0.134').trim();
+  const devicePort = parseInt(process.env.DEVICE_PORT || process.env.K60_PORT || '4370', 10) || 4370;
+
+  let pollIntervalSec = 10;
+  if (process.env.POLL_INTERVAL_SEC) {
+    pollIntervalSec = Math.max(5, parseInt(process.env.POLL_INTERVAL_SEC, 10) || 10);
+  } else if (process.env.POLL_INTERVAL_MS) {
+    pollIntervalSec = Math.max(5, Math.round((parseInt(process.env.POLL_INTERVAL_MS, 10) || 10000) / 1000));
+  }
+
+  const heartbeatIntervalSec = Math.max(30, parseInt(process.env.HEARTBEAT_INTERVAL_SEC || '120', 10) || 120);
+  const syncBatchSize = Math.max(1, Math.min(200, parseInt(process.env.SYNC_BATCH_SIZE || '50', 10) || 50));
+
   return {
-    deviceIp: process.env.DEVICE_IP || '192.168.0.134',
-    devicePort: parseInt(process.env.DEVICE_PORT || '4370', 10),
+    deviceIp,
+    devicePort,
     cloudApiUrl: validatedUrl,
     bridgeSecretToken: secret.trim(),
-    pollIntervalSec: parseInt(process.env.POLL_INTERVAL_SEC || '10', 10),
+    pollIntervalSec,
+    heartbeatIntervalSec,
+    syncBatchSize,
+    initialSyncSince: (process.env.INITIAL_SYNC_SINCE || '').trim() || null,
     allowExternalApi: allowExternal,
     stateFile: STATE_FILE,
     cacheFile: CACHE_FILE,
   };
+}
+
+/**
+ * Splits an array into fixed-size chunks.
+ */
+function chunkArray(items, chunkSize = 50) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const size = Math.max(1, chunkSize);
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
 }
 
 /**
@@ -156,12 +290,18 @@ function serializeDeviceRecordTimeToDhakaIso(recordTime) {
 }
 
 /**
+ * Converts a node-zklib recordTime into BOTH canonical Asia/Dhaka ISO (+06:00)
+ * and its true UTC epoch milliseconds, making filtering 100% independent of PC timezone.
+ */
+function resolveRecordDhakaTimestamp(recordTime) {
+  const dhakaIso = serializeDeviceRecordTimeToDhakaIso(recordTime);
+  const utcMs = new Date(dhakaIso).getTime();
+  return { dhakaIso, utcMs };
+}
+
+/**
  * Safely formats any error (ZKError, Error, string, object, or rejected promise)
  * into a clear diagnostic string without leaking secrets or biometric data.
- * 
- * Note on node-zklib: ZKError does not extend Error and has no .message property.
- * Instead, the underlying system/socket error is in .err (with .code, .message),
- * and .command / .ip contain the failing operation and device target.
  */
 function formatDiagnosticError(err, secretToRedact = '') {
   if (err === null || err === undefined) {
@@ -211,7 +351,7 @@ function formatDiagnosticError(err, secretToRedact = '') {
   }
 
   const codeStr = code ? ` (code: ${code})` : '';
-  let result = (command || ip) ? `ZKError${command}${ip}: ${summary}${codeStr}` : `${summary}${codeStr}`;
+  let result = command || ip ? `ZKError${command}${ip}: ${summary}${codeStr}` : `${summary}${codeStr}`;
 
   // Safe redaction of secret tokens
   if (secretToRedact && typeof secretToRedact === 'string' && secretToRedact.length > 0) {
@@ -223,7 +363,6 @@ function formatDiagnosticError(err, secretToRedact = '') {
 
 /**
  * Safely extracts attendance records array from node-zklib getAttendances() return value.
- * node-zklib getAttendances() returns an object: { data: Array<Record>, err: Error|null }.
  */
 function extractAttendanceRecords(logs) {
   if (!logs) return [];
@@ -235,13 +374,6 @@ function extractAttendanceRecords(logs) {
 /**
  * Detects whether a Prisma error is specifically a P2002 Unique Constraint violation
  * on AttendanceLog's (biometricUserId, punchTime) composite key.
- * 
- * Strict Safety Invariants:
- * 1. Requires err.code === 'P2002'
- * 2. Specifically verifies that the target fields or constraint name match AttendanceLog's
- *    biometricUserId + punchTime composite key.
- * 3. Never swallows unrelated P2002 errors (e.g. on student_attendances, employee_attendances, users).
- * 4. Never swallows non-P2002 database failures (e.g. P2003 foreign key error, P1001 connection loss).
  */
 function isAttendanceLogDuplicateError(err) {
   if (!err || typeof err !== 'object' || err.code !== 'P2002') {
@@ -251,17 +383,14 @@ function isAttendanceLogDuplicateError(err) {
   const target = err.meta?.target;
   const modelName = err.meta?.modelName;
 
-  // If modelName is explicitly specified and is NOT AttendanceLog, it is definitely unrelated
   if (modelName && modelName !== 'AttendanceLog') {
     return false;
   }
 
-  // 1. Array of fields from Prisma client: must contain both biometricUserId and punchTime
   if (Array.isArray(target)) {
     return target.includes('biometricUserId') && target.includes('punchTime');
   }
 
-  // 2. String target or constraint name (e.g. attendance_logs_biometricUserId_punchTime_key or biometricUserId_punchTime)
   if (typeof target === 'string') {
     const hasBiometric = target.includes('biometricUserId');
     const hasPunchTime = target.includes('punchTime');
@@ -269,7 +398,6 @@ function isAttendanceLogDuplicateError(err) {
     return (hasBiometric && hasPunchTime) || (isAttendanceLogs && hasBiometric && hasPunchTime);
   }
 
-  // 3. Fallback check on error message specifically pointing to attendance_logs (biometricUserId, punchTime)
   if (typeof err.message === 'string') {
     const msg = err.message;
     const hasBiometric = msg.includes('biometricUserId');
@@ -280,10 +408,6 @@ function isAttendanceLogDuplicateError(err) {
   return false;
 }
 
-/**
- * Loads the persistent bridge state from bridge_state.json.
- * If no state exists, returns null.
- */
 function loadBridgeState(filePath = STATE_FILE) {
   try {
     if (fs.existsSync(filePath)) {
@@ -291,25 +415,19 @@ function loadBridgeState(filePath = STATE_FILE) {
       return JSON.parse(data);
     }
   } catch (err) {
-    console.error('⚠️ Error reading bridge state file:', err.message);
+    writeLogLine('WARN', `Error reading bridge state file: ${err.message}`);
   }
   return null;
 }
 
-/**
- * Persists the latest synced state to disk atomically.
- */
 function saveBridgeState(state, filePath = STATE_FILE) {
   try {
     atomicWriteJson(filePath, state);
   } catch (err) {
-    console.error('⚠️ Error saving bridge state file:', err.message);
+    writeLogLine('WARN', `Error saving bridge state file: ${err.message}`);
   }
 }
 
-/**
- * Loads offline cached punches.
- */
 function loadOfflineCache(filePath = CACHE_FILE) {
   try {
     if (fs.existsSync(filePath)) {
@@ -318,71 +436,160 @@ function loadOfflineCache(filePath = CACHE_FILE) {
       return Array.isArray(parsed) ? deduplicateAndSortPunches(parsed) : [];
     }
   } catch (err) {
-    console.error('⚠️ Error reading offline cache:', err.message);
+    writeLogLine('WARN', `Error reading offline cache: ${err.message}`);
   }
   return [];
 }
 
-/**
- * Saves offline punches to disk atomically.
- */
 function saveOfflineCache(punches, filePath = CACHE_FILE) {
   try {
     const sorted = deduplicateAndSortPunches(punches);
     atomicWriteJson(filePath, sorted);
   } catch (err) {
-    console.error('⚠️ Error writing offline cache:', err.message);
+    writeLogLine('WARN', `Error writing offline cache: ${err.message}`);
   }
 }
 
 /**
- * Posts an array of punches to the Attendance Sync API.
+ * Posts an array of punches to the Attendance Sync API in safe fixed-size chunks.
  * Handles partial failures by isolating and returning only unprocessed/failed punches.
  */
-async function sendPunchesToCloud(punches, config = null) {
+async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
   if (!punches || punches.length === 0) {
-    return { success: true, remainingPunches: [] };
+    return { success: true, remainingPunches: [], syncedCount: 0 };
   }
   const cfg = config || getBridgeConfig();
+  const batchSize = cfg.syncBatchSize || 50;
+  const chunks = chunkArray(punches, batchSize);
+
+  const failedPunches = [];
+  let syncedCount = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const batchTag = chunks.length > 1 ? ` [batch ${i + 1}/${chunks.length}]` : '';
+
+    try {
+      writeLogLine('INFO', `📡 Sending ${chunk.length} punch(es)${batchTag} to server (${cfg.cloudApiUrl})...`);
+      const response = await httpClient.post(
+        cfg.cloudApiUrl,
+        {
+          punches: chunk,
+          deviceIp: cfg.deviceIp,
+          devicePort: cfg.devicePort,
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'x-bridge-token': cfg.bridgeSecretToken,
+          },
+          timeout: 30000,
+        }
+      );
+
+      if (response.data && response.data.success) {
+        const serverErrors = response.data.errors;
+
+        if (Array.isArray(serverErrors) && serverErrors.length > 0) {
+          writeLogLine(
+            'WARN',
+            `⚠️ Partial server sync${batchTag}: ${chunk.length - serverErrors.length} processed, ${serverErrors.length} failed.`
+          );
+          const failedKeySet = new Set(
+            serverErrors
+              .filter((e) => e && e.punch)
+              .map((e) => `${String(e.punch.userId).trim()}_${String(e.punch.timestamp).trim()}`)
+          );
+          const remainingFromChunk = chunk.filter((p) => failedKeySet.has(`${p.userId}_${p.timestamp}`));
+          failedPunches.push(...remainingFromChunk);
+          syncedCount += chunk.length - remainingFromChunk.length;
+        } else {
+          syncedCount += chunk.length;
+          writeLogLine(
+            'INFO',
+            `✅ Synced ${chunk.length} punch(es)${batchTag}! (Server: ${response.data.message || 'OK'})`
+          );
+        }
+      } else {
+        writeLogLine('ERROR', `⚠️ Server returned error status${batchTag}: ${JSON.stringify(response.data)}`);
+        failedPunches.push(...chunk);
+        // Preserve any subsequent unsent chunks as well
+        for (let j = i + 1; j < chunks.length; j++) {
+          failedPunches.push(...chunks[j]);
+        }
+        return {
+          success: false,
+          partial: syncedCount > 0,
+          remainingPunches: failedPunches,
+          syncedCount,
+        };
+      }
+    } catch (error) {
+      const safeErr = formatDiagnosticError(error, cfg.bridgeSecretToken);
+      writeLogLine('ERROR', `❌ Cloud Sync Failed${batchTag} (${safeErr}). Preserving in offline queue.`);
+      failedPunches.push(...chunk);
+      for (let j = i + 1; j < chunks.length; j++) {
+        failedPunches.push(...chunks[j]);
+      }
+      return {
+        success: false,
+        partial: syncedCount > 0,
+        remainingPunches: failedPunches,
+        syncedCount,
+      };
+    }
+  }
+
+  if (failedPunches.length > 0) {
+    return {
+      success: false,
+      partial: syncedCount > 0,
+      remainingPunches: failedPunches,
+      syncedCount,
+    };
+  }
+
+  return { success: true, remainingPunches: [], syncedCount };
+}
+
+/**
+ * Sends a lightweight heartbeat to the cloud server so the Dashboard & Biometric Settings
+ * reflect real-time bridge PC and K60 LAN health even when zero new punches occur.
+ */
+async function sendHeartbeatToCloud(config, status = {}, httpClient = axios) {
+  const cfg = config || getBridgeConfig();
+  const payload = {
+    type: 'heartbeat',
+    heartbeat: true,
+    deviceIp: cfg.deviceIp,
+    devicePort: cfg.devicePort,
+    deviceReachable: status.deviceReachable !== false,
+    queueLength: typeof status.queueLength === 'number' ? status.queueLength : 0,
+    hostname: os.hostname(),
+    bridgeVersion: BRIDGE_VERSION,
+  };
 
   try {
-    console.log(`📡 Sending ${punches.length} punch(es) to server (${cfg.cloudApiUrl})...`);
-    const response = await axios.post(
-      cfg.cloudApiUrl,
-      { punches },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-          'x-bridge-token': cfg.bridgeSecretToken,
-        },
-        timeout: 15000,
-      }
-    );
+    const response = await httpClient.post(cfg.cloudApiUrl, payload, {
+      headers: {
+        'Content-Type': 'application/json',
+        'x-bridge-token': cfg.bridgeSecretToken,
+      },
+      timeout: 15000,
+    });
 
     if (response.data && response.data.success) {
-      const serverErrors = response.data.errors;
-
-      // Handle Partial Failure: isolate punches that failed processing on server
-      if (Array.isArray(serverErrors) && serverErrors.length > 0) {
-        console.warn(`⚠️ Partial server sync: ${punches.length - serverErrors.length} processed, ${serverErrors.length} failed.`);
-        const failedKeySet = new Set(
-          serverErrors
-            .filter((e) => e && e.punch)
-            .map((e) => `${String(e.punch.userId).trim()}_${String(e.punch.timestamp).trim()}`)
-        );
-        const remaining = punches.filter((p) => failedKeySet.has(`${p.userId}_${p.timestamp}`));
-        return { success: false, partial: true, remainingPunches: remaining };
-      }
-
-      console.log(`✅ Successfully synced ${punches.length} punch(es)! (Server: ${response.data.message || 'OK'})`);
-      return { success: true, remainingPunches: [] };
-    } else {
-      console.error('⚠️ Server returned error status:', response.data);
-      return { success: false, remainingPunches: punches };
+      writeLogLine(
+        'INFO',
+        `💓 Heartbeat OK (K60 LAN: ${payload.deviceReachable ? 'Reachable' : 'UNREACHABLE'}, Queue: ${payload.queueLength})`
+      );
+      return { success: true, data: response.data };
     }
+    return { success: false, error: response.data?.message || 'Unknown heartbeat response' };
   } catch (error) {
-    console.error(`❌ Cloud Sync Failed (${error.message}). Preserving in offline queue.`);
-    return { success: false, remainingPunches: punches };
+    const safeErr = formatDiagnosticError(error, cfg.bridgeSecretToken);
+    writeLogLine('WARN', `⚠️ Heartbeat failed (${safeErr})`);
+    return { success: false, error: safeErr };
   }
 }
 
@@ -392,8 +599,9 @@ let isFlushingQueue = false;
 /**
  * Retries and flushes pending offline queue.
  * Returns true if the queue is empty or successfully uploaded; false if items remain.
+ * Optional onFlushed callback receives the successfully flushed punches so checkpoint can advance.
  */
-async function flushOfflineQueue(config) {
+async function flushOfflineQueue(config, onFlushed = null, httpClient = axios) {
   if (isFlushingQueue) return false;
   isFlushingQueue = true;
 
@@ -401,17 +609,21 @@ async function flushOfflineQueue(config) {
     const queue = loadOfflineCache(config.cacheFile);
     if (!queue || queue.length === 0) return true;
 
-    console.log(`🔄 Attempting to flush ${queue.length} pending offline punch(es)...`);
-    const result = await sendPunchesToCloud(queue, config);
+    writeLogLine('INFO', `🔄 Attempting to flush ${queue.length} pending offline punch(es)...`);
+    const result = await sendPunchesToCloud(queue, config, httpClient);
 
     if (result.success) {
       saveOfflineCache([], config.cacheFile);
-      console.log('✅ Offline queue fully flushed and cleared.');
+      writeLogLine('INFO', '✅ Offline queue fully flushed and cleared.');
+      if (typeof onFlushed === 'function') {
+        try {
+          onFlushed(queue);
+        } catch {}
+      }
       return true;
     } else {
-      // Save only remaining/failed punches to prevent queue loss
       saveOfflineCache(result.remainingPunches, config.cacheFile);
-      console.warn(`⚠️ Offline queue flush incomplete. ${result.remainingPunches.length} punch(es) remain queued.`);
+      writeLogLine('WARN', `⚠️ Offline queue flush incomplete. ${result.remainingPunches.length} punch(es) remain queued.`);
       return false;
     }
   } finally {
@@ -419,28 +631,77 @@ async function flushOfflineQueue(config) {
   }
 }
 
+function parseCliArgs(argv = process.argv.slice(2)) {
+  const opts = {
+    once: false,
+    since: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--once') {
+      opts.once = true;
+    } else if (arg === '--since' && argv[i + 1]) {
+      opts.since = argv[i + 1];
+      i++;
+    } else if (arg.startsWith('--since=')) {
+      opts.since = arg.slice('--since='.length);
+    }
+  }
+  return opts;
+}
+
 /**
  * Main Bridge Daemon Process
  */
-async function runBridge() {
+async function runBridge(cliOptions = null) {
+  const opts = cliOptions || parseCliArgs();
   const config = getBridgeConfig();
 
-  console.log('================================================================');
-  console.log('   YWCA Nursery School - ZKTeco Biometric Sync Bridge Daemon    ');
-  console.log(`   Device Target : ${config.deviceIp}:${config.devicePort}`);
-  console.log(`   Sync Endpoint : ${config.cloudApiUrl} ${config.allowExternalApi ? '[EXTERNAL APPROVED]' : '[LOCAL ONLY]'}`);
-  console.log(`   Poll Interval : ${config.pollIntervalSec}s`);
-  console.log('================================================================');
+  fileLoggingEnabled = true;
+  pruneOldLogs();
+
+  writeLogLine('INFO', '================================================================');
+  writeLogLine('INFO', `   YWCA Nursery School - ZKTeco K60 Bridge Daemon (v${BRIDGE_VERSION})`);
+  writeLogLine('INFO', `   Host PC       : ${os.hostname()} (${os.platform()} ${os.release()})`);
+  writeLogLine('INFO', `   Device Target : ${config.deviceIp}:${config.devicePort}`);
+  writeLogLine('INFO', `   Sync Endpoint : ${config.cloudApiUrl} ${config.allowExternalApi ? '[EXTERNAL APPROVED]' : '[LOCAL ONLY]'}`);
+  writeLogLine('INFO', `   Poll / HB     : Every ${config.pollIntervalSec}s / Heartbeat ${config.heartbeatIntervalSec}s`);
+  writeLogLine('INFO', `   Batch Size    : ${config.syncBatchSize} punches/request`);
+  writeLogLine('INFO', '================================================================');
 
   // Initialize or restore state
   let state = loadBridgeState(config.stateFile);
   let lastProcessedTime;
 
-  if (state && state.lastProcessedIso) {
+  const sinceSpec = parseInitialSinceDate(opts.since || (!state ? config.initialSyncSince : null));
+
+  if (opts.since && sinceSpec) {
+    // Explicit CLI --since flag overrides checkpoint intentionally for catch-up sync
+    lastProcessedTime = sinceSpec.date;
+    state = {
+      ...(state || {}),
+      lastProcessedIso: sinceSpec.iso,
+      lastSyncAt: new Date().toISOString(),
+      totalSyncedCount: state?.totalSyncedCount || 0,
+      initializedAt: state?.initializedAt || new Date().toISOString(),
+    };
+    saveBridgeState(state, config.stateFile);
+    writeLogLine('INFO', `📅 Checkpoint set via --since: Monitoring punches AFTER ${state.lastProcessedIso}`);
+  } else if (state && state.lastProcessedIso) {
     lastProcessedTime = new Date(state.lastProcessedIso);
-    console.log(`📂 Resumed state from bridge_state.json: Last synced punch at ${state.lastProcessedIso}`);
+    writeLogLine('INFO', `📂 Resumed state from bridge_state.json: Last synced punch at ${state.lastProcessedIso}`);
+  } else if (sinceSpec) {
+    lastProcessedTime = sinceSpec.date;
+    state = {
+      lastProcessedIso: sinceSpec.iso,
+      lastSyncAt: new Date().toISOString(),
+      totalSyncedCount: 0,
+      initializedAt: new Date().toISOString(),
+    };
+    saveBridgeState(state, config.stateFile);
+    writeLogLine('INFO', `🆕 Initialized new bridge state (INITIAL_SYNC_SINCE). Monitoring AFTER: ${state.lastProcessedIso}`);
   } else {
-    // Fresh start: Default to NOW to protect against historical log backfill
+    // Fresh start: Default to NOW to protect against unwanted historical log backfill
     lastProcessedTime = new Date();
     state = {
       lastProcessedIso: lastProcessedTime.toISOString(),
@@ -449,114 +710,197 @@ async function runBridge() {
       initializedAt: new Date().toISOString(),
     };
     saveBridgeState(state, config.stateFile);
-    console.log(`🆕 Initialized new bridge state. Monitoring punches created AFTER: ${state.lastProcessedIso}`);
+    writeLogLine('INFO', `🆕 Initialized new bridge state. Monitoring punches created AFTER: ${state.lastProcessedIso}`);
+  }
+
+  function advanceCheckpointFromPunches(flushedPunches) {
+    if (!Array.isArray(flushedPunches) || flushedPunches.length === 0) return;
+    const newest = flushedPunches[flushedPunches.length - 1];
+    const newestMs = new Date(newest.timestamp).getTime();
+    if (!isNaN(newestMs) && newestMs > lastProcessedTime.getTime()) {
+      lastProcessedTime = new Date(newestMs);
+      state.lastProcessedIso = newest.timestamp;
+      state.lastSyncAt = new Date().toISOString();
+      state.totalSyncedCount = (state.totalSyncedCount || 0) + flushedPunches.length;
+      saveBridgeState(state, config.stateFile);
+    }
   }
 
   // Initial startup flush of offline queue
-  await flushOfflineQueue(config);
+  await flushOfflineQueue(config, advanceCheckpointFromPunches);
 
   let isPolling = false;
+  let isShuttingDown = false;
+  let activeZk = null;
+  let pollTimer = null;
+  let lastHeartbeatSentMs = 0;
+  let lastDeviceReachable = null;
+
+  async function destroyZkSocket(zkInstance) {
+    if (!zkInstance) return;
+    try {
+      await zkInstance.disconnect();
+    } catch {}
+    try {
+      if (zkInstance.zklibTcp && zkInstance.zklibTcp.socket) {
+        zkInstance.zklibTcp.socket.destroy();
+        zkInstance.zklibTcp.socket = null;
+      }
+      if (zkInstance.zklibUdp && zkInstance.zklibUdp.socket) {
+        zkInstance.zklibUdp.socket.close();
+        zkInstance.zklibUdp.socket = null;
+      }
+    } catch {}
+  }
+
+  async function maybeSendHeartbeat(deviceReachable) {
+    const now = Date.now();
+    const stateChanged = lastDeviceReachable !== null && lastDeviceReachable !== deviceReachable;
+    const intervalElapsed = lastHeartbeatSentMs === 0 || now - lastHeartbeatSentMs >= config.heartbeatIntervalSec * 1000;
+
+    if (stateChanged || intervalElapsed) {
+      const queueLength = loadOfflineCache(config.cacheFile).length;
+      const hb = await sendHeartbeatToCloud(config, { deviceReachable, queueLength });
+      if (hb.success) {
+        lastHeartbeatSentMs = now;
+      }
+    }
+    lastDeviceReachable = deviceReachable;
+  }
 
   async function pollCycle() {
-    if (isPolling) return;
+    if (isPolling || isShuttingDown) return;
     isPolling = true;
     let zk = null;
+    let deviceReachable = false;
+    let syncedToCloudThisCycle = false;
 
     try {
       // 1. In-loop auto-flush: Always attempt to flush any pending offline queue first
       const pendingBefore = loadOfflineCache(config.cacheFile);
       if (pendingBefore.length > 0) {
-        await flushOfflineQueue(config);
+        const flushed = await flushOfflineQueue(config, advanceCheckpointFromPunches);
+        if (flushed) {
+          syncedToCloudThisCycle = true;
+        }
       }
 
       // 2. Instantiate fresh ZKLib per polling cycle to guarantee clean socket lifecycle
       zk = new ZKLib(config.deviceIp, config.devicePort, 10000, 4000);
+      activeZk = zk;
       await zk.createSocket();
       const logs = await zk.getAttendances();
+      deviceReachable = true;
+
       const allRecords = extractAttendanceRecords(logs);
 
-      // Filter punches strictly newer than lastProcessedTime
-      const newRecords = allRecords.filter((item) => {
-        const punchDate = new Date(item.recordTime);
-        return punchDate.getTime() > lastProcessedTime.getTime();
-      });
+      // Normalize EVERY recordTime using Asia/Dhaka (+06:00) so comparison is PC-timezone immune
+      const newRecords = [];
+      for (const item of allRecords) {
+        if (!item || !item.deviceUserId || !item.recordTime) continue;
+        const { dhakaIso, utcMs } = resolveRecordDhakaTimestamp(item.recordTime);
+        if (!isNaN(utcMs) && utcMs > lastProcessedTime.getTime()) {
+          newRecords.push({
+            userId: String(item.deviceUserId).trim(),
+            timestamp: dhakaIso,
+            utcMs,
+            verifyMode: 1,
+          });
+        }
+      }
 
       if (newRecords.length > 0) {
-        // Sort ascending so we process chronologically
-        newRecords.sort((a, b) => new Date(a.recordTime).getTime() - new Date(b.recordTime).getTime());
+        // Sort ascending chronologically
+        newRecords.sort((a, b) => a.utcMs - b.utcMs);
 
-        const punchesPayload = newRecords.map((item) => ({
-          userId: String(item.deviceUserId).trim(),
-          timestamp: serializeDeviceRecordTimeToDhakaIso(item.recordTime),
-          verifyMode: 1, // Integer verifyMode
+        const punchesPayload = newRecords.map((r) => ({
+          userId: r.userId,
+          timestamp: r.timestamp,
+          verifyMode: r.verifyMode,
         }));
 
-        // Check if there is still an unresolved offline queue:
         const remainingQueue = loadOfflineCache(config.cacheFile);
         if (remainingQueue.length > 0) {
-          // If offline queue has pending punches, append new punches to queue
-          // to preserve chronological order without skipping earlier punches!
+          // Offline queue still pending -> append to preserve strict chronological order
           const combined = deduplicateAndSortPunches([...remainingQueue, ...punchesPayload]);
           saveOfflineCache(combined, config.cacheFile);
-          console.log(`📦 Appended ${punchesPayload.length} new punch(es) to offline queue (Total queued: ${combined.length}).`);
+          writeLogLine('INFO', `📦 Appended ${punchesPayload.length} new punch(es) to offline queue (Total queued: ${combined.length}).`);
         } else {
-          // Normal online path: Send directly
-          console.log(`\n🎯 Detected ${punchesPayload.length} new punch(es) on device.`);
+          writeLogLine('INFO', `🎯 Detected ${punchesPayload.length} new punch(es) on K60 device.`);
           const result = await sendPunchesToCloud(punchesPayload, config);
 
           if (result.success) {
-            // Update lastProcessedTime to the newest punch in this batch
-            const newestRecord = newRecords[newRecords.length - 1];
-            const newestDhakaIso = serializeDeviceRecordTimeToDhakaIso(newestRecord.recordTime);
-            lastProcessedTime = new Date(newestRecord.recordTime);
-
-            state.lastProcessedIso = newestDhakaIso;
-            state.lastSyncAt = new Date().toISOString();
-            state.totalSyncedCount = (state.totalSyncedCount || 0) + punchesPayload.length;
-            saveBridgeState(state, config.stateFile);
+            syncedToCloudThisCycle = true;
+            lastHeartbeatSentMs = Date.now();
+            advanceCheckpointFromPunches(punchesPayload);
           } else {
-            // Append failed/remaining punches to offline cache
             saveOfflineCache(result.remainingPunches, config.cacheFile);
           }
         }
       }
     } catch (err) {
+      deviceReachable = false;
       const diagMsg = formatDiagnosticError(err, config.bridgeSecretToken);
-      console.error(`[${new Date().toLocaleTimeString()}] ⚠️ Device poll error: ${diagMsg}`);
+      writeLogLine('WARN', `⚠️ Device poll error: ${diagMsg}`);
     } finally {
-      if (zk) {
-        try {
-          await zk.disconnect();
-        } catch {}
-        // Defensive cleanup: Ensure socket references are cleared
-        try {
-          if (zk.zklibTcp && zk.zklibTcp.socket) {
-            zk.zklibTcp.socket.destroy();
-            zk.zklibTcp.socket = null;
-          }
-          if (zk.zklibUdp && zk.zklibUdp.socket) {
-            zk.zklibUdp.socket.close();
-            zk.zklibUdp.socket = null;
-          }
-        } catch {}
-        zk = null;
+      await destroyZkSocket(zk);
+      activeZk = null;
+      zk = null;
+
+      // Send heartbeat if due (or if K60 reachability just changed)
+      if (!isShuttingDown) {
+        if (syncedToCloudThisCycle && deviceReachable) {
+          lastHeartbeatSentMs = Date.now();
+          lastDeviceReachable = true;
+        } else {
+          await maybeSendHeartbeat(deviceReachable);
+        }
       }
+
       isPolling = false;
     }
   }
 
+  const gracefulShutdown = async (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    writeLogLine('INFO', `🛑 Received ${signal}. Shutting down bridge daemon gracefully...`);
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (activeZk) {
+      await destroyZkSocket(activeZk);
+      activeZk = null;
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => { gracefulShutdown('SIGINT'); });
+  process.on('SIGTERM', () => { gracefulShutdown('SIGTERM'); });
+
+  if (opts.once) {
+    await pollCycle();
+    writeLogLine('INFO', '✅ Single-cycle sync (--once) completed.');
+    return;
+  }
+
   // Schedule recurring poll cycle safely
-  setInterval(pollCycle, config.pollIntervalSec * 1000);
+  pollTimer = setInterval(pollCycle, config.pollIntervalSec * 1000);
   // Run first cycle immediately
-  pollCycle();
+  await pollCycle();
 }
 
 module.exports = {
+  BRIDGE_VERSION,
   getBridgeConfig,
   validateTargetUrl,
+  parseInitialSinceDate,
+  chunkArray,
   atomicWriteJson,
   deduplicateAndSortPunches,
   serializeDeviceRecordTimeToDhakaIso,
+  resolveRecordDhakaTimestamp,
   formatDiagnosticError,
   extractAttendanceRecords,
   loadBridgeState,
@@ -564,24 +908,14 @@ module.exports = {
   loadOfflineCache,
   saveOfflineCache,
   sendPunchesToCloud,
+  sendHeartbeatToCloud,
   flushOfflineQueue,
   isAttendanceLogDuplicateError,
 };
 
 if (require.main === module) {
-  let isShuttingDown = false;
-  const gracefulShutdown = (signal) => {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-    console.log(`\n🛑 Received ${signal}. Shutting down bridge daemon gracefully...`);
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-
   runBridge().catch((err) => {
-    console.error('Fatal bridge daemon error:', err.message);
+    writeLogLine('ERROR', `Fatal bridge daemon error: ${err.message}`);
     process.exit(1);
   });
 }

@@ -9,12 +9,138 @@ import {
 } from '@/lib/timezone';
 import { NextResponse } from 'next/server';
 
-const SYNC_SECRET = process.env.BIOMETRIC_SYNC_SECRET || 'ywca_zkteco_k40_bridge_sync_token_secret_9988';
+const DEFAULT_DEV_SYNC_SECRET = 'ywca_zkteco_k40_bridge_sync_token_secret_9988';
+
+function getActiveSyncSecret(): string {
+  return (process.env.BIOMETRIC_SYNC_SECRET || DEFAULT_DEV_SYNC_SECRET).trim();
+}
+
+function extractBridgeToken(request: Request): string {
+  const headerToken = request.headers.get('x-bridge-token');
+  if (headerToken) return headerToken.trim();
+  const auth = request.headers.get('authorization');
+  if (auth && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
 
 interface PunchItem {
   userId: string; // Biometric User ID / Badge number in K60
   timestamp: string; // ISO string or local wall-clock string
   verifyMode?: number;
+}
+
+interface HeartbeatMeta {
+  deviceIp?: string;
+  devicePort?: number;
+  deviceReachable?: boolean;
+  queueLength?: number;
+  hostname?: string;
+  bridgeVersion?: string;
+}
+
+/**
+ * Updates the primary BiometricDevice heartbeat/sync timestamp and status safely.
+ * Never throws so punch persistence is never blocked by device metadata updates.
+ */
+async function touchBiometricDeviceHealth(meta: HeartbeatMeta = {}): Promise<{
+  id: number;
+  name: string;
+  ipAddress: string;
+  port: number;
+  status: string;
+  lastSyncAt: Date | null;
+} | null> {
+  try {
+    const now = new Date();
+    const desiredStatus = meta.deviceReachable === false ? 'device_offline' : 'active';
+    const existing = await prisma.biometricDevice.findFirst({
+      orderBy: { id: 'asc' },
+    });
+
+    if (existing) {
+      return await prisma.biometricDevice.update({
+        where: { id: existing.id },
+        data: {
+          lastSyncAt: now,
+          status: desiredStatus,
+          ...(meta.deviceIp ? { ipAddress: String(meta.deviceIp).trim().slice(0, 50) } : {}),
+          ...(meta.devicePort && Number.isInteger(meta.devicePort) && meta.devicePort > 0 && meta.devicePort <= 65535
+            ? { port: meta.devicePort }
+            : {}),
+        },
+        select: {
+          id: true,
+          name: true,
+          ipAddress: true,
+          port: true,
+          status: true,
+          lastSyncAt: true,
+        },
+      });
+    }
+
+    return await prisma.biometricDevice.create({
+      data: {
+        name: 'Main Gate K60 Device',
+        ipAddress: (meta.deviceIp && String(meta.deviceIp).trim().slice(0, 50)) || '192.168.0.134',
+        port: meta.devicePort && Number.isInteger(meta.devicePort) ? meta.devicePort : 4370,
+        secretKey: getActiveSyncSecret(),
+        status: desiredStatus,
+        lastSyncAt: now,
+      },
+      select: {
+        id: true,
+        name: true,
+        ipAddress: true,
+        port: true,
+        status: true,
+        lastSyncAt: true,
+      },
+    });
+  } catch (err) {
+    console.error('Failed to update BiometricDevice health:', err);
+    return null;
+  }
+}
+
+/**
+ * GET /api/attendance/sync
+ * Read-only connectivity & authentication check for the school PC bridge (check_setup.js).
+ * Verifies x-bridge-token without modifying any attendance or log records.
+ */
+export async function GET(request: Request) {
+  try {
+    const providedToken = extractBridgeToken(request);
+    if (!providedToken || providedToken !== getActiveSyncSecret()) {
+      return NextResponse.json({ success: false, message: 'Invalid bridge secret token' }, { status: 401 });
+    }
+
+    const device = await prisma.biometricDevice.findFirst({
+      orderBy: { id: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        ipAddress: true,
+        port: true,
+        status: true,
+        lastSyncAt: true,
+      },
+    });
+
+    const dhakaNow = getDhakaAttendanceInfo(new Date());
+
+    return NextResponse.json({
+      success: true,
+      message: 'Bridge authentication and cloud endpoint verified.',
+      serverTimeUtc: new Date().toISOString(),
+      serverTimeDhaka: `${dhakaNow.dateOnlyStr} ${dhakaNow.formattedTime12h} (Asia/Dhaka)`,
+      device: device || null,
+    });
+  } catch (error: any) {
+    return NextResponse.json({ success: false, message: error.message }, { status: 500 });
+  }
 }
 
 /**
@@ -44,13 +170,44 @@ async function safeCreateAttendanceLog(data: {
 
 export async function POST(request: Request) {
   try {
-    const authHeader = request.headers.get('x-bridge-token') || request.headers.get('authorization')?.replace('Bearer ', '');
-    if (authHeader !== SYNC_SECRET) {
+    const providedToken = extractBridgeToken(request);
+    if (!providedToken || providedToken !== getActiveSyncSecret()) {
       return NextResponse.json({ success: false, message: 'Invalid bridge secret token' }, { status: 401 });
     }
 
     const body = await request.json();
-    const punches: PunchItem[] = Array.isArray(body.punches) ? body.punches : [body];
+
+    // Handle lightweight Bridge Heartbeat (zero attendance mutations)
+    if (body && (body.type === 'heartbeat' || body.heartbeat === true)) {
+      const updatedDevice = await touchBiometricDeviceHealth({
+        deviceIp: body.deviceIp,
+        devicePort: typeof body.devicePort === 'number' ? body.devicePort : undefined,
+        deviceReachable: body.deviceReachable !== false,
+        queueLength: typeof body.queueLength === 'number' ? body.queueLength : undefined,
+        hostname: body.hostname,
+        bridgeVersion: body.bridgeVersion,
+      });
+
+      const dhakaNow = getDhakaAttendanceInfo(new Date());
+      return NextResponse.json({
+        success: true,
+        type: 'heartbeat',
+        message: body.deviceReachable === false
+          ? 'Heartbeat recorded (Bridge online, K60 device unreachable on school LAN).'
+          : 'Heartbeat recorded (Bridge and K60 device online).',
+        serverTimeDhaka: `${dhakaNow.dateOnlyStr} ${dhakaNow.formattedTime12h}`,
+        device: updatedDevice,
+      });
+    }
+
+    const punches: PunchItem[] = Array.isArray(body?.punches) ? body.punches : body?.userId ? [body] : [];
+
+    // Update BiometricDevice lastSyncAt on valid sync traffic
+    await touchBiometricDeviceHealth({
+      deviceIp: body?.deviceIp,
+      devicePort: typeof body?.devicePort === 'number' ? body.devicePort : undefined,
+      deviceReachable: true,
+    });
 
     if (punches.length === 0) {
       return NextResponse.json({ success: true, message: 'No punches provided', processedCount: 0 });
@@ -69,7 +226,7 @@ export async function POST(request: Request) {
 
         const biometricUserId = String(userId).trim();
         const punchDate = normalizePunchTimestamp(timestamp);
-        const { startOfDay, dhakaHour, dhakaMinute, formattedTime12h } = getDhakaAttendanceInfo(punchDate);
+        const { startOfDay, dhakaHour, dhakaMinute } = getDhakaAttendanceInfo(punchDate);
 
         // 1. Quarantine known setup / test IDs (e.g. historical test ID "2")
         if (isKnownTestId(biometricUserId)) {
@@ -174,9 +331,25 @@ export async function POST(request: Request) {
             });
             // Biometric attendance SMS notifications are disabled per school policy.
           } else {
-            // Subsequent punch: Exit / Out-Time
+            // Subsequent punch: Handle missing inTime or Exit / Out-Time
+            if (!existingAtt.inTime) {
+              const cutoff = parseShiftCutoff(enrollment.shift?.startTime);
+              const status = existingAtt.status === 'EXCUSED'
+                ? 'EXCUSED'
+                : evaluateLateness(dhakaHour, dhakaMinute, cutoff.cutoffHour, cutoff.cutoffMinute);
+              await prisma.studentAttendance.update({
+                where: { id: existingAtt.id },
+                data: {
+                  inTime: punchDate,
+                  status,
+                },
+              });
+              processedCount++;
+              continue;
+            }
+
             // 1. Exact in-time replay isolation: If timestamp is identical to inTime, do not touch outTime
-            if (existingAtt.inTime && punchDate.getTime() === existingAtt.inTime.getTime()) {
+            if (punchDate.getTime() === existingAtt.inTime.getTime()) {
               processedCount++;
               continue;
             }
@@ -187,9 +360,9 @@ export async function POST(request: Request) {
               continue;
             }
 
-            // 3. Legitimate subsequent punch: Update outTime to the latest distinct physical punch
+            // 3. Legitimate subsequent punch: Update outTime only if strictly after inTime and existing outTime
             const prevOutMs = existingAtt.outTime ? existingAtt.outTime.getTime() : 0;
-            if (punchDate.getTime() > prevOutMs) {
+            if (punchDate.getTime() > existingAtt.inTime.getTime() && punchDate.getTime() > prevOutMs) {
               await prisma.studentAttendance.update({
                 where: { id: existingAtt.id },
                 data: {
@@ -239,7 +412,7 @@ export async function POST(request: Request) {
           });
 
           if (!existingAtt) {
-            // First punch of the day: In-Time (Default staff cutoff: 08:30 AM)
+            // First punch of the day: In-Time (Default staff cutoff: 08:30 AM + grace via lib/timezone.ts)
             const status = evaluateLateness(dhakaHour, dhakaMinute, 8, 30);
             await prisma.employeeAttendance.create({
               data: {
@@ -252,9 +425,24 @@ export async function POST(request: Request) {
               },
             });
           } else {
-            // Subsequent punch: Exit / Out-Time
+            // Subsequent punch: Handle missing inTime or Exit / Out-Time
+            if (!existingAtt.inTime) {
+              const status = existingAtt.status === 'EXCUSED'
+                ? 'EXCUSED'
+                : evaluateLateness(dhakaHour, dhakaMinute, 8, 30);
+              await prisma.employeeAttendance.update({
+                where: { id: existingAtt.id },
+                data: {
+                  inTime: punchDate,
+                  status,
+                },
+              });
+              processedCount++;
+              continue;
+            }
+
             // 1. Exact in-time replay isolation: If timestamp is identical to inTime, do not touch outTime
-            if (existingAtt.inTime && punchDate.getTime() === existingAtt.inTime.getTime()) {
+            if (punchDate.getTime() === existingAtt.inTime.getTime()) {
               processedCount++;
               continue;
             }
@@ -265,9 +453,9 @@ export async function POST(request: Request) {
               continue;
             }
 
-            // 3. Legitimate subsequent punch: Update outTime to latest distinct physical punch
+            // 3. Legitimate subsequent punch: Update outTime only if strictly after inTime and existing outTime
             const prevOutMs = existingAtt.outTime ? existingAtt.outTime.getTime() : 0;
-            if (punchDate.getTime() > prevOutMs) {
+            if (punchDate.getTime() > existingAtt.inTime.getTime() && punchDate.getTime() > prevOutMs) {
               await prisma.employeeAttendance.update({
                 where: { id: existingAtt.id },
                 data: {

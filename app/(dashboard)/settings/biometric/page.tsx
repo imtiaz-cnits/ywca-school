@@ -1,48 +1,272 @@
 'use client';
 
 import {
-    Check,
-    Copy,
-    Fingerprint,
-    Key,
-    Server,
-    ShieldCheck,
-    Terminal
+  Activity,
+  AlertTriangle,
+  Check,
+  Copy,
+  FileCode2,
+  Fingerprint,
+  Key,
+  Lock,
+  RefreshCw,
+  Save,
+  Server,
+  ShieldCheck,
+  Terminal,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
-import { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 
-export default function BiometricSettingsPage() {
-  const [copiedToken, setCopiedToken] = useState(false);
-  const syncSecret = 'ywca_zkteco_k40_bridge_sync_token_secret_9988';
-  const apiEndpoint = 'https://your-domain.com/api/attendance/sync';
+interface DeviceHealth {
+  id: number;
+  name: string;
+  ipAddress: string;
+  port: number;
+  status: string;
+  lastSyncAt: string | null;
+  lastSyncDhaka: string | null;
+  minutesSinceLastSync: number | null;
+  health: 'ONLINE' | 'DEVICE_OFFLINE' | 'OFFLINE';
+  healthLabel: string;
+}
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedToken(true);
-    toast.success('Copied to clipboard');
-    setTimeout(() => setCopiedToken(false), 2000);
+interface BiometricApiData {
+  canManage: boolean;
+  device: DeviceHealth;
+  config: {
+    syncEndpointUrl: string;
+    secretConfigured: boolean;
+    secretPreview: string | null;
+    timezone: string;
+    staffCutoff: string;
+    autoSmsEnabled: boolean;
+    heartbeatIntervalSec: number;
   };
+  stats: {
+    todayDate: string;
+    todayTotalLogs: number;
+    todayProcessedLogs: number;
+    todayUnmappedLogs: number;
+    latestPunchUserId: string | null;
+    latestPunchDhaka: string | null;
+  };
+}
+
+export default function BiometricSettingsPage() {
+  const [data, setData] = useState<BiometricApiData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  // Editable device fields
+  const [deviceName, setDeviceName] = useState('Main Gate K60 Device');
+  const [ipAddress, setIpAddress] = useState('192.168.0.134');
+  const [port, setPort] = useState('4370');
+  const [formInitialized, setFormInitialized] = useState(false);
+
+  // Copy feedback
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const fetchSettings = async (silent = false) => {
+    try {
+      if (!silent) setLoading(true);
+      const res = await fetch('/api/settings/biometric', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.success) {
+        setData(json);
+        if (!formInitialized && json.device) {
+          setDeviceName(json.device.name || 'Main Gate K60 Device');
+          setIpAddress(json.device.ipAddress || '192.168.0.134');
+          setPort(String(json.device.port || 4370));
+          setFormInitialized(true);
+        }
+      } else if (!silent) {
+        toast.error(json.message || 'Failed to load biometric settings');
+      }
+    } catch {
+      if (!silent) toast.error('Network error loading biometric settings');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchSettings();
+    const interval = setInterval(() => fetchSettings(true), 15000);
+    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleCopy = (key: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    toast.success('Copied to clipboard');
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const handleSaveDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await fetch('/api/settings/biometric', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: deviceName.trim(),
+          ipAddress: ipAddress.trim(),
+          port: Number(port),
+        }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        toast.success('Device settings saved');
+        await fetchSettings(true);
+      } else {
+        toast.error(json.message || 'Failed to save settings');
+      }
+    } catch {
+      toast.error('Network error while saving device settings');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const apiEndpoint = data?.config?.syncEndpointUrl || '';
+  const secretConfigured = data?.config?.secretConfigured ?? false;
+  const secretPreview = data?.config?.secretPreview || null;
+  const health = data?.device?.health || 'OFFLINE';
+
+  const generatedEnvBlock = `# ZKTeco K60 Biometric Bridge Configuration (School PC)
+DEVICE_IP=${ipAddress.trim() || '192.168.0.134'}
+DEVICE_PORT=${port.trim() || '4370'}
+POLL_INTERVAL_SEC=10
+HEARTBEAT_INTERVAL_SEC=120
+SYNC_BATCH_SIZE=50
+
+# Live Cloud Sync Endpoint
+CLOUD_API_URL=${apiEndpoint || 'https://your-domain.com/api/attendance/sync'}
+# Copy BIOMETRIC_SYNC_SECRET directly from your VPS / aaPanel .env file:
+BIOMETRIC_SYNC_SECRET=PASTE_YOUR_VPS_SECRET_HERE
+ALLOW_EXTERNAL_API=true`;
+
+  const healthStyles =
+    health === 'ONLINE'
+      ? {
+          wrap: 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800',
+          badge: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300',
+          dot: 'bg-emerald-500 animate-pulse',
+          icon: <Wifi className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />,
+        }
+      : health === 'DEVICE_OFFLINE'
+        ? {
+            wrap: 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800',
+            badge: 'bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300',
+            dot: 'bg-amber-500 animate-pulse',
+            icon: <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400" />,
+          }
+        : {
+            wrap: 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800',
+            badge: 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300',
+            dot: 'bg-rose-500',
+            icon: <WifiOff className="w-5 h-5 text-rose-500" />,
+          };
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-          <Fingerprint className="w-5 h-5 text-indigo-600" />
-          ZKTeco K60 Biometric Device & Sync Agent Configuration
-        </h1>
-        <p className="text-xs text-slate-500 mt-0.5">
-          Step-by-step connection guide for physical ZKTeco attendance devices on school premises.
-        </p>
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <Fingerprint className="w-5 h-5 text-indigo-600" />
+            ZKTeco K60 Biometric Device &amp; Live Sync Configuration
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Live heartbeat monitoring, cloud sync endpoint, and Windows PC bridge setup.
+          </p>
+        </div>
+
+        <button
+          onClick={() => fetchSettings()}
+          className="self-start sm:self-auto flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-indigo-600 shadow-sm"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh Status
+        </button>
+      </div>
+
+      {/* Live Health Banner */}
+      <div className={`rounded-2xl border p-5 shadow-sm transition-colors ${healthStyles.wrap}`}>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 flex items-center justify-center shrink-0">
+              {healthStyles.icon}
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  {data?.device?.name || 'Main Gate K60 Device'}
+                </h2>
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${healthStyles.badge}`}>
+                  <span className={`w-2 h-2 rounded-full ${healthStyles.dot}`} />
+                  {data?.device?.healthLabel || 'Checking status...'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-xs text-slate-600 dark:text-slate-400">
+                <span>
+                  LAN Target:{' '}
+                  <code className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    {data?.device?.ipAddress || '192.168.0.134'}:{data?.device?.port || 4370}
+                  </code>
+                </span>
+                <span>
+                  Last Heartbeat / Sync:{' '}
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    {data?.device?.lastSyncDhaka || 'Never connected yet'}
+                  </span>
+                  {data?.device?.minutesSinceLastSync !== null && data?.device?.minutesSinceLastSync !== undefined && (
+                    <span className="ml-1 text-slate-500">
+                      ({data.device.minutesSinceLastSync === 0 ? 'just now' : `${data.device.minutesSinceLastSync}m ago`})
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Today Sync Counters */}
+          <div className="grid grid-cols-3 gap-2.5 shrink-0">
+            <div className="px-3.5 py-2 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-800 text-center">
+              <p className="text-[10px] font-medium text-slate-500">Today Punches</p>
+              <p className="text-lg font-bold font-mono text-slate-900 dark:text-white">
+                {data?.stats?.todayTotalLogs ?? 0}
+              </p>
+            </div>
+            <div className="px-3.5 py-2 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-800 text-center">
+              <p className="text-[10px] font-medium text-slate-500">Mapped</p>
+              <p className="text-lg font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                {data?.stats?.todayProcessedLogs ?? 0}
+              </p>
+            </div>
+            <div className="px-3.5 py-2 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-800 text-center">
+              <p className="text-[10px] font-medium text-slate-500">Unmapped</p>
+              <p className="text-lg font-bold font-mono text-amber-600 dark:text-amber-400">
+                {data?.stats?.todayUnmappedLogs ?? 0}
+              </p>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
-        {/* Connection Credentials Card */}
+        {/* Left Column: Endpoint, Device Config & Setup Guide */}
         <div className="lg:col-span-2 space-y-6">
+          {/* Cloud Sync Credentials Card */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Key className="w-4 h-4 text-indigo-600" />
-              Cloud Sync Credentials
+              Live Cloud Sync Endpoint &amp; Token Status
             </h2>
 
             <div>
@@ -53,112 +277,238 @@ export default function BiometricSettingsPage() {
                 <input
                   type="text"
                   readOnly
-                  value={apiEndpoint}
+                  value={apiEndpoint || 'Loading...'}
                   className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 font-mono text-xs focus:outline-none"
                 />
                 <button
-                  onClick={() => handleCopy(apiEndpoint)}
-                  className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 rounded-xl font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1"
+                  type="button"
+                  disabled={!apiEndpoint}
+                  onClick={() => handleCopy('endpoint', apiEndpoint)}
+                  className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1 shrink-0"
                 >
-                  <Copy className="w-3.5 h-3.5" /> Copy
+                  {copiedKey === 'endpoint' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'endpoint' ? 'Copied' : 'Copy'}
                 </button>
               </div>
             </div>
 
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Biometric Bridge Secret Token (Keep Private)
+                Biometric Bridge Secret (`BIOMETRIC_SYNC_SECRET`)
               </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={syncSecret}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 font-mono text-xs focus:outline-none"
-                />
-                <button
-                  onClick={() => handleCopy(syncSecret)}
-                  className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 rounded-xl font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1"
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Lock className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <div>
+                    <p className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {data?.canManage && secretPreview ? secretPreview : 'Restricted to Administrators'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      For security, the plaintext secret is never sent to the browser. Copy it directly from your server <code className="font-mono">.env</code> (aaPanel).
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-semibold shrink-0 self-start sm:self-center ${
+                    secretConfigured
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                  }`}
                 >
-                  {copiedToken ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedToken ? 'Copied' : 'Copy'}
-                </button>
+                  {secretConfigured ? 'Configured in .env' : 'Not Set in .env'}
+                </span>
               </div>
             </div>
+
+            {/* Ready-to-Paste .env Template (with safe placeholder) */}
+            {data?.canManage && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <FileCode2 className="w-3.5 h-3.5 text-indigo-600" />
+                    School PC `.env` Template (Paste VPS Secret Manually)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('env', generatedEnvBlock)}
+                    className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 rounded-lg font-semibold flex items-center gap-1"
+                  >
+                    {copiedKey === 'env' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKey === 'env' ? 'Copied Template' : 'Copy Template'}
+                  </button>
+                </div>
+                <pre className="p-3.5 rounded-xl bg-slate-900 text-emerald-400 font-mono text-[11px] overflow-x-auto leading-relaxed">
+                  {generatedEnvBlock}
+                </pre>
+              </div>
+            )}
           </div>
+
+          {/* Device Hardware Settings Form */}
+          <form
+            onSubmit={handleSaveDevice}
+            className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Server className="w-4 h-4 text-indigo-600" />
+                Registered K60 Hardware Settings
+              </h2>
+              {data?.canManage && (
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold flex items-center gap-1.5 disabled:opacity-50 shadow-sm"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saving ? 'Saving...' : 'Save Device'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Device Name
+                </label>
+                <input
+                  type="text"
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                  disabled={!data?.canManage}
+                  required
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Static LAN IP Address
+                </label>
+                <input
+                  type="text"
+                  value={ipAddress}
+                  onChange={(e) => setIpAddress(e.target.value)}
+                  disabled={!data?.canManage}
+                  required
+                  placeholder="192.168.0.134"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-slate-800 dark:text-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  TCP / UDP Port
+                </label>
+                <input
+                  type="number"
+                  value={port}
+                  onChange={(e) => setPort(e.target.value)}
+                  disabled={!data?.canManage}
+                  required
+                  min={1}
+                  max={65535}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-slate-800 dark:text-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60"
+                />
+              </div>
+            </div>
+          </form>
 
           {/* Setup Guide Card */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Terminal className="w-4 h-4 text-indigo-600" />
-              How To Setup On School Local PC
+              School Local PC Setup Guide (Windows 10 / 11)
             </h2>
 
             <div className="space-y-3 text-slate-600 dark:text-slate-400 text-xs leading-relaxed">
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
                 <p className="font-bold text-slate-900 dark:text-white mb-1">
-                  1. Setup Physical ZKTeco K60 Device:
+                  1. Verify System-Wide Node.js &amp; K60 LAN IP:
                 </p>
                 <p>
-                  Connect the K60 machine to the school router with an ethernet LAN cable or WiFi.
-                  Go to <span className="font-semibold text-slate-800 dark:text-slate-200">K60 Menu ➔ Comm. ➔ Network</span> and set IP Address to <code className="bg-white dark:bg-slate-900 px-1 py-0.5 rounded font-mono text-indigo-600">192.168.0.134</code> (or any static local IP) and Port <code className="bg-white dark:bg-slate-900 px-1 py-0.5 rounded font-mono text-indigo-600">4370</code>.
+                  Ensure the school PC runs <span className="font-semibold text-slate-800 dark:text-slate-200">Windows 10 or Windows 11 (64-bit)</span> with Node.js v20 LTS installed system-wide (<code className="font-mono text-indigo-600">C:\Program Files\nodejs\node.exe</code>).
+                  On K60, confirm Static IP <code className="bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded font-mono text-indigo-600">{ipAddress}</code> and Port <code className="bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded font-mono text-indigo-600">{port}</code>.
                 </p>
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
                 <p className="font-bold text-slate-900 dark:text-white mb-1">
-                  2. Install Sync Bridge Script:
+                  2. Configure `.env` &amp; Run Pre-Flight Check:
                 </p>
                 <p>
-                  On the school desktop/laptop computer (connected to the same WiFi/router), open terminal in <code className="bg-white dark:bg-slate-900 px-1 py-0.5 rounded font-mono text-indigo-600">scripts/zkteco-bridge/</code> and run:
+                  Paste the template above into <code className="font-mono text-indigo-600">.env</code> inside the bridge folder, replace <code className="font-mono text-indigo-600">PASTE_YOUR_VPS_SECRET_HERE</code> with your aaPanel <code className="font-mono">.env</code> secret, then double-click <code className="font-mono text-indigo-600">check_connection.bat</code>.
                 </p>
-                <pre className="mt-2 p-2.5 rounded-lg bg-slate-900 text-emerald-400 font-mono text-[11px] overflow-x-auto">
-                  npm install{'\n'}
-                  node bridge.js
-                </pre>
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
                 <p className="font-bold text-slate-900 dark:text-white mb-1">
-                  3. Automatic Windows Background Service (Optional):
+                  3. Enable 24/7 Direct `node.exe` Windows Task Scheduler Service:
                 </p>
                 <p>
-                  You can register <code className="font-mono text-indigo-600">bridge.js</code> as a background Windows service using <span className="font-semibold">node-windows</span> or <span className="font-semibold">PM2 for Windows</span>, so it starts automatically whenever the computer turns on.
+                  Right-click <code className="font-mono text-indigo-600">install_autostart.bat</code> ➔ <span className="font-semibold text-slate-800 dark:text-slate-200">Run as administrator</span>.
+                  It runs <code className="font-mono">node.exe bridge.js</code> directly under <code className="font-mono">NT AUTHORITY\SYSTEM</code> at PC boot (no VBScript, zero popup window, 1-minute auto-restart on failure).
                 </p>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Device Spec Card */}
+        {/* Right Column: Resilience & Policy Cards */}
         <div className="space-y-4">
           <div className="bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 rounded-2xl p-5 space-y-3">
             <h3 className="font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-indigo-600" />
-              Offline Resilience
+              Offline Queue &amp; Duplicate Safety
             </h3>
             <p className="text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed">
-              If the school internet goes down, the local sync agent buffers all punches in a local cache file. As soon as the internet recovers, all pending punches are automatically uploaded to the cloud server!
+              If the school internet goes down, the local bridge buffers every punch atomically in{' '}
+              <code className="font-mono">offline_punches.json</code> and uploads them in exact chronological order once internet returns.
+              Composite database keys ensure replays never create duplicates.
             </p>
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
             <h3 className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-              <Server className="w-4 h-4 text-indigo-600" />
-              K60 Hardware Parameters
+              <Activity className="w-4 h-4 text-indigo-600" />
+              K60 Sync Policy &amp; Parameters
             </h3>
-            <div className="space-y-2 text-slate-600 dark:text-slate-400 text-[11px]">
-              <div className="flex justify-between">
+            <div className="space-y-2.5 text-slate-600 dark:text-slate-400 text-[11px]">
+              <div className="flex justify-between gap-2">
                 <span>Default Port:</span>
-                <span className="font-mono font-bold text-slate-800 dark:text-slate-200">4370 (UDP/TCP)</span>
+                <span className="font-mono font-bold text-slate-800 dark:text-slate-200">4370 (TCP/UDP)</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span>Protocol:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">ZKEM / Standalone</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">ZKTeco Standalone</span>
               </div>
-              <div className="flex justify-between">
-                <span>Auto SMS Trigger:</span>
-                <span className="font-bold text-emerald-600">Enabled</span>
+              <div className="flex justify-between gap-2">
+                <span>Canonical Timezone:</span>
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  {data?.config?.timezone || 'Asia/Dhaka (+06:00)'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Staff Late Cutoff:</span>
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  {data?.config?.staffCutoff || '08:30 AM (+5m grace)'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Heartbeat Interval:</span>
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  Every {data?.config?.heartbeatIntervalSec || 120}s
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Biometric Auto-SMS:</span>
+                <span className="font-semibold text-slate-500 dark:text-slate-400">
+                  {data?.config?.autoSmsEnabled ? 'Enabled' : 'Disabled (Policy)'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <span>Latest Punch Seen:</span>
+                <span className="font-mono text-slate-800 dark:text-slate-200 text-right">
+                  {data?.stats?.latestPunchDhaka || 'None yet'}
+                </span>
               </div>
             </div>
           </div>
@@ -167,4 +517,3 @@ export default function BiometricSettingsPage() {
     </div>
   );
 }
-

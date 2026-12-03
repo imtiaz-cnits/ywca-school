@@ -58,5 +58,6 @@ export const config = {
     '/api/attendance/manual/:path*',
     '/api/sms/:path*',
     '/api/dashboard/:path*',
+    '/api/settings/:path*',
   ],
 };

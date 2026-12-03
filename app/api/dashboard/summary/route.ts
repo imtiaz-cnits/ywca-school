@@ -1,11 +1,16 @@
+import {
+  computeDeviceHealth,
+  enrichRecentAttendanceLogs,
+  getOrCreatePrimaryBiometricDevice,
+} from '@/lib/biometric';
 import prisma from '@/lib/prisma';
 import { getSmsBalance } from '@/lib/sms';
-import { format } from 'date-fns';
+import { getDhakaAttendanceInfo } from '@/lib/timezone';
 import { NextResponse } from 'next/server';
 
 export async function GET() {
   try {
-    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const todayStr = getDhakaAttendanceInfo(new Date()).dateOnlyStr;
     const startOfToday = new Date(`${todayStr}T00:00:00.000Z`);
 
     const [
@@ -16,8 +21,9 @@ export async function GET() {
       totalSections,
       todayStudentAttendance,
       todayEmployeeAttendance,
-      recentPunches,
+      rawRecentPunches,
       currentSession,
+      biometricDeviceRow,
     ] = await Promise.all([
       prisma.student.count({ where: { status: 'active' } }),
       prisma.employee.count({ where: { type: 'TEACHER', status: 'active' } }),
@@ -35,11 +41,15 @@ export async function GET() {
         _count: { status: true },
       }),
       prisma.attendanceLog.findMany({
-        take: 10,
+        take: 15,
         orderBy: { punchTime: 'desc' },
       }),
       prisma.session.findFirst({ where: { isCurrent: true } }),
+      getOrCreatePrimaryBiometricDevice(),
     ]);
+
+    const recentPunches = await enrichRecentAttendanceLogs(rawRecentPunches);
+    const biometricDevice = computeDeviceHealth(biometricDeviceRow);
 
     // SMS Balance
     let smsInfo = { totalSent: 'N/A', balance: 'N/A' };
@@ -79,7 +89,9 @@ export async function GET() {
         studentAttendance: studentAttSummary,
         employeeAttendance: employeeAttSummary,
         sms: smsInfo,
+        biometricDevice,
       },
+      biometricDevice,
       recentPunches,
     });
   } catch (error: any) {

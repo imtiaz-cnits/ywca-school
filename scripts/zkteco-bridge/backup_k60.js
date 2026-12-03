@@ -15,10 +15,16 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Load local .env first, then fallback to project root .env
+try {
+  require('dotenv').config({ path: path.join(__dirname, '.env') });
+  require('dotenv').config({ path: path.join(__dirname, '../../.env') });
+} catch {}
+
 // Configuration
 const DEFAULT_CONFIG = {
-  deviceIp: process.env.DEVICE_IP || '192.168.0.134',
-  devicePort: parseInt(process.env.DEVICE_PORT || '4370', 10),
+  deviceIp: (process.env.DEVICE_IP || process.env.K60_IP || '192.168.0.134').trim(),
+  devicePort: parseInt(process.env.DEVICE_PORT || process.env.K60_PORT || '4370', 10) || 4370,
   timeoutMs: parseInt(process.env.TIMEOUT_MS || '15000', 10),
   inport: 4000,
   backupRootDir: path.join(__dirname, 'backups'),

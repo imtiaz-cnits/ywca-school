@@ -1,13 +1,22 @@
 {
-  "name": "ywca-zkteco-k40-bridge",
-  "version": "1.0.0",
+  "name": "ywca-zkteco-k60-bridge",
+  "version": "2.0.0",
   "description": "Local Sync Bridge daemon for ZKTeco K60 Biometric attendance to YWCA Next.js Cloud",
   "main": "bridge.js",
   "scripts": {
     "start": "node bridge.js",
+    "sync:today": "node bridge.js --since today",
+    "sync:once": "node bridge.js --once",
+    "check": "node check_setup.js",
     "info": "node backup_k60.js --info-only",
-    "backup": "node backup_k60.js",
-    "test:backup": "node test_backup_mock.js"
+    "backup": "node backup_k60.js --confirm-extraction",
+    "package:pc": "node package_for_pc.js",
+    "test:backup": "node test_backup_mock.js",
+    "test:daemon": "node test_bridge_daemon.js",
+    "test:reliability": "node test_reliability_recovery.js",
+    "test:guards": "node test_safety_guards.js",
+    "test:timezone": "node test_sync_timezone.js",
+    "test:duplicates": "node test_api_duplicate_hardening.js"
   },
   "dependencies": {
     "axios": "^1.7.9",
@@ -15,4 +24,3 @@
     "node-zklib": "^1.0.8"
   }
 }
-
