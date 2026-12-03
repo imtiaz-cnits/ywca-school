@@ -35,6 +35,8 @@ const {
   saveOfflineCache,
   sendPunchesToCloud,
   sendHeartbeatToCloud,
+  reportCommandStatusToCloud,
+  executeRemoteCommand,
   flushOfflineQueue,
 } = require('./bridge');
 
@@ -549,11 +551,167 @@ async function runAllTests() {
     console.error('❌ Test 17 Failed:', err.message);
   }
 
+  // Test 18: Heartbeat returns pendingCommand from server response
+  try {
+    const mockHttpWithCmd = {
+      post: async () => ({
+        data: {
+          success: true,
+          type: 'heartbeat',
+          pendingCommand: { id: 42, commandType: 'PULL_SINCE', targetDate: '2026-11-01' },
+        },
+      }),
+    };
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'TEST_SECRET_CMD',
+    };
+    const hb = await sendHeartbeatToCloud(mockCfg, { deviceReachable: true, queueLength: 0 }, mockHttpWithCmd);
+    assert.strictEqual(hb.success, true);
+    assert.deepStrictEqual(hb.pendingCommand, { id: 42, commandType: 'PULL_SINCE', targetDate: '2026-11-01' });
+
+    console.log('✅ Test 18 Passed: sendHeartbeatToCloud parses pendingCommand from server heartbeat response.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 18 Failed:', err.message);
+  }
+
+  // Test 19: executeRemoteCommand pulls K60 logs >= targetDate (+06:00), batches in 50s, never rolls checkpoint backwards, reports COMPLETED
+  try {
+    const statusUpdates = [];
+    const uploadedBatches = [];
+    let socketDisconnected = false;
+    let liveCheckpointMs = Date.parse('2026-12-03T09:00:00+06:00'); // Newer than pulled records
+
+    const mockRecords = [
+      // Before 2026-11-01 -> MUST be excluded
+      { deviceUserId: '1100', recordTime: new Date(2026, 9, 31, 23, 59, 59) },
+      // On/After 2026-11-01 -> 3 records across 2 batches (batchSize = 2)
+      { deviceUserId: '1101', recordTime: new Date(2026, 10, 1, 8, 15, 0) },
+      { deviceUserId: '1102', recordTime: new Date(2026, 10, 1, 8, 25, 0) },
+      { deviceUserId: '1103', recordTime: new Date(2026, 10, 15, 8, 30, 0) },
+    ];
+
+    const mockZkFactory = () => ({
+      createSocket: async () => true,
+      getAttendances: async () => ({ data: mockRecords, err: null }),
+      disconnect: async () => { socketDisconnected = true; },
+    });
+
+    const mockHttp = {
+      post: async (_url, body) => {
+        if (body.type === 'command_status') {
+          statusUpdates.push(body);
+          return { data: { success: true } };
+        }
+        uploadedBatches.push(body.punches);
+        // Batch 1 (2 punches): 1 new, 1 duplicate; Batch 2 (1 punch): 1 new
+        const isFirst = uploadedBatches.length === 1;
+        return {
+          data: {
+            success: true,
+            processedCount: isFirst ? 1 : 1,
+            duplicateCount: isFirst ? 1 : 0,
+            unmappedCount: 0,
+            quarantinedCount: 0,
+          },
+        };
+      },
+    };
+
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'TEST_SECRET_PULL',
+      syncBatchSize: 2,
+    };
+
+    const advanceFn = (punches) => {
+      const newestMs = new Date(punches[punches.length - 1].timestamp).getTime();
+      if (newestMs > liveCheckpointMs) liveCheckpointMs = newestMs;
+    };
+
+    const res = await executeRemoteCommand(
+      { id: 7, commandType: 'PULL_SINCE', targetDate: '2026-11-01' },
+      mockCfg,
+      { createZkClient: mockZkFactory, httpClient: mockHttp, onAdvanceCheckpoint: advanceFn }
+    );
+
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(socketDisconnected, true, 'K60 socket must disconnect cleanly after pull');
+    assert.strictEqual(uploadedBatches.length, 2, '3 records with batchSize 2 must upload in 2 batches');
+    assert.strictEqual(res.totalFetched, 3, 'Must exclude Oct 31 punch and include 3 punches from Nov 1+');
+    assert.strictEqual(res.syncedCount, 2);
+    assert.strictEqual(res.duplicateCount, 1);
+    assert.strictEqual(statusUpdates.length, 2, 'Must report RUNNING then COMPLETED');
+    assert.strictEqual(statusUpdates[0].status, 'RUNNING');
+    assert.strictEqual(statusUpdates[1].status, 'COMPLETED');
+    assert.strictEqual(statusUpdates[1].totalFetched, 3);
+    assert.strictEqual(statusUpdates[1].syncedCount, 2);
+    assert.strictEqual(statusUpdates[1].duplicateCount, 1);
+    // Live checkpoint MUST NOT have rolled back to Nov 15!
+    assert.strictEqual(liveCheckpointMs, Date.parse('2026-12-03T09:00:00+06:00'));
+
+    console.log('✅ Test 19 Passed: executeRemoteCommand filters +06:00 date, batches uploads, protects live checkpoint, and reports COMPLETED.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 19 Failed:', err.message);
+  }
+
+  // Test 20: executeRemoteCommand reports FAILED cleanly with redacted error if K60 is unreachable
+  try {
+    const statusUpdates = [];
+    const mockZkFail = () => ({
+      createSocket: async () => {
+        throw { err: new Error('connect ETIMEDOUT with SECRET_SHOULD_HIDE'), command: 'TCP CONNECT', ip: '192.168.0.134' };
+      },
+      disconnect: async () => {},
+    });
+    const mockHttp = {
+      post: async (_url, body) => {
+        if (body.type === 'command_status') {
+          statusUpdates.push(body);
+          return { data: { success: true } };
+        }
+        return { data: { success: true } };
+      },
+    };
+    const mockCfg = {
+      deviceIp: '192.168.0.134',
+      devicePort: 4370,
+      cloudApiUrl: 'http://localhost:3000/api/attendance/sync',
+      bridgeSecretToken: 'SECRET_SHOULD_HIDE',
+      syncBatchSize: 50,
+    };
+
+    const failRes = await executeRemoteCommand(
+      { id: 8, commandType: 'PULL_SINCE', targetDate: '2026-11-01' },
+      mockCfg,
+      { createZkClient: mockZkFail, httpClient: mockHttp }
+    );
+
+    assert.strictEqual(failRes.success, false);
+    assert.strictEqual(statusUpdates.length, 2);
+    assert.strictEqual(statusUpdates[0].status, 'RUNNING');
+    assert.strictEqual(statusUpdates[1].status, 'FAILED');
+    assert.strictEqual(statusUpdates[1].deviceReachable, false);
+    assert(!statusUpdates[1].errorMessage.includes('SECRET_SHOULD_HIDE'), 'Error message must redact secret');
+    assert(statusUpdates[1].errorMessage.includes('ETIMEDOUT'));
+
+    console.log('✅ Test 20 Passed: executeRemoteCommand reports FAILED with redacted diagnostic error when K60 fails.');
+    passedTests++;
+  } catch (err) {
+    console.error('❌ Test 20 Failed:', err.message);
+  }
+
   // Clean up temporary test files
   if (fs.existsSync(TEST_TMP_STATE)) fs.unlinkSync(TEST_TMP_STATE);
   if (fs.existsSync(TEST_TMP_CACHE)) fs.unlinkSync(TEST_TMP_CACHE);
 
-  const TOTAL_TESTS = 17;
+  const TOTAL_TESTS = 20;
   console.log(`\n🎉 Results: ${passedTests}/${TOTAL_TESTS} Bridge Daemon tests passed successfully!`);
 
   if (passedTests !== TOTAL_TESTS) {

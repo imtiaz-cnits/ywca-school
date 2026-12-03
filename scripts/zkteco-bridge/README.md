@@ -25,7 +25,7 @@ Extract `ywca-k60-bridge.zip` to a permanent system path such as:
    DEVICE_IP=192.168.0.134
    DEVICE_PORT=4370
    POLL_INTERVAL_SEC=10
-   HEARTBEAT_INTERVAL_SEC=120
+   HEARTBEAT_INTERVAL_SEC=30
    SYNC_BATCH_SIZE=50
    CLOUD_API_URL=https://ywca.codenextit.com/api/attendance/sync
    BIOMETRIC_SYNC_SECRET=PASTE_YOUR_VPS_SECRET_HERE
@@ -50,7 +50,7 @@ Double-click **`check_connection.bat`** (or run `npm run check`):
    * Registers Windows Task Scheduler task `YWCA_K60_Attendance_Bridge` running **`node.exe bridge.js` directly** under `NT AUTHORITY\SYSTEM` (`AtStartup`).
    * Zero VBScript files (no Windows Defender false positives) and zero console popups.
    * Starts automatically at PC boot (even before Windows login) and auto-restarts within 1 minute on failure.
-   * Sends a cloud health heartbeat every 2 minutes so the Live Dashboard shows **K60 Bridge: Live Online**.
+   * Sends a cloud health heartbeat every 30 seconds so the Live Dashboard shows **K60 Bridge: Live Online** and automatically executes any **Remote Historical Pull** queued from the web dashboard (no AnyDesk needed!).
 
 ---
 

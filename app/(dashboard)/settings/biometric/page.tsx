@@ -3,11 +3,17 @@
 import {
   Activity,
   AlertTriangle,
+  Calendar,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
+  DownloadCloud,
   FileCode2,
   Fingerprint,
+  History,
   Key,
+  Loader2,
   Lock,
   RefreshCw,
   Save,
@@ -16,8 +22,9 @@ import {
   Terminal,
   Wifi,
   WifiOff,
+  XCircle,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 interface DeviceHealth {
@@ -55,6 +62,32 @@ interface BiometricApiData {
   };
 }
 
+interface BridgeCommandItem {
+  id: number;
+  commandType: string;
+  targetDate: string;
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | string;
+  requestedBy: string | null;
+  totalFetched: number;
+  syncedCount: number;
+  duplicateCount: number;
+  unmappedCount: number;
+  quarantinedCount: number;
+  errorMessage: string | null;
+  createdAtDhaka: string | null;
+  startedAtDhaka: string | null;
+  completedAtDhaka: string | null;
+}
+
+function shiftDateDays(yyyyMmDd: string, deltaDays: number): string {
+  const [y, m, d] = yyyyMmDd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
 export default function BiometricSettingsPage() {
   const [data, setData] = useState<BiometricApiData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -66,38 +99,94 @@ export default function BiometricSettingsPage() {
   const [port, setPort] = useState('4370');
   const [formInitialized, setFormInitialized] = useState(false);
 
+  // Remote Historical Pull state
+  const [pullDate, setPullDate] = useState('');
+  const [pullDateInit, setPullDateInit] = useState(false);
+  const [pullSubmitting, setPullSubmitting] = useState(false);
+  const [activeCommand, setActiveCommand] = useState<BridgeCommandItem | null>(null);
+  const [commands, setCommands] = useState<BridgeCommandItem[]>([]);
+  const prevActiveIdRef = useRef<number | null>(null);
+
   // Copy feedback
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const fetchSettings = async (silent = false) => {
+  const fetchCommands = useCallback(async (canManageFlag?: boolean) => {
+    if (canManageFlag === false) return;
     try {
-      if (!silent) setLoading(true);
-      const res = await fetch('/api/settings/biometric', { cache: 'no-store' });
+      const res = await fetch('/api/settings/biometric/command', { cache: 'no-store' });
+      if (!res.ok) return;
       const json = await res.json();
       if (json.success) {
-        setData(json);
-        if (!formInitialized && json.device) {
-          setDeviceName(json.device.name || 'Main Gate K60 Device');
-          setIpAddress(json.device.ipAddress || '192.168.0.134');
-          setPort(String(json.device.port || 4370));
-          setFormInitialized(true);
+        const nextActive: BridgeCommandItem | null = json.activeCommand || null;
+        const nextList: BridgeCommandItem[] = json.commands || [];
+
+        // Detect completion transition to notify admin and refresh today counters
+        if (prevActiveIdRef.current !== null && !nextActive) {
+          const finished = nextList.find((c) => c.id === prevActiveIdRef.current);
+          if (finished?.status === 'COMPLETED') {
+            toast.success(
+              `Historical pull completed! New: ${finished.syncedCount}, Duplicates: ${finished.duplicateCount}`
+            );
+          } else if (finished?.status === 'FAILED') {
+            toast.error(`Historical pull failed: ${finished.errorMessage || 'Check school PC bridge logs'}`);
+          }
         }
-      } else if (!silent) {
-        toast.error(json.message || 'Failed to load biometric settings');
+        prevActiveIdRef.current = nextActive ? nextActive.id : null;
+        setActiveCommand(nextActive);
+        setCommands(nextList);
       }
     } catch {
-      if (!silent) toast.error('Network error loading biometric settings');
-    } finally {
-      if (!silent) setLoading(false);
+      // ignore transient network errors
     }
-  };
+  }, []);
+
+  const fetchSettings = useCallback(
+    async (silent = false) => {
+      try {
+        if (!silent) setLoading(true);
+        const res = await fetch('/api/settings/biometric', { cache: 'no-store' });
+        const json = await res.json();
+        if (json.success) {
+          setData(json);
+          if (!formInitialized && json.device) {
+            setDeviceName(json.device.name || 'Main Gate K60 Device');
+            setIpAddress(json.device.ipAddress || '192.168.0.134');
+            setPort(String(json.device.port || 4370));
+            setFormInitialized(true);
+          }
+          if (!pullDateInit && json.stats?.todayDate) {
+            setPullDate(`${json.stats.todayDate.slice(0, 8)}01`);
+            setPullDateInit(true);
+          }
+          if (json.canManage) {
+            fetchCommands(true);
+          }
+        } else if (!silent) {
+          toast.error(json.message || 'Failed to load biometric settings');
+        }
+      } catch {
+        if (!silent) toast.error('Network error loading biometric settings');
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [fetchCommands, formInitialized, pullDateInit]
+  );
 
   useEffect(() => {
     fetchSettings();
     const interval = setInterval(() => fetchSettings(true), 15000);
     return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [fetchSettings]);
+
+  // Fast 5-second polling while a remote command is PENDING or RUNNING
+  useEffect(() => {
+    if (!data?.canManage || !activeCommand) return;
+    const timer = setInterval(() => {
+      fetchCommands(true);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [data?.canManage, activeCommand, fetchCommands]);
 
   const handleCopy = (key: string, text: string) => {
     navigator.clipboard.writeText(text);
@@ -133,16 +222,48 @@ export default function BiometricSettingsPage() {
     }
   };
 
+  const handleQueueHistoricalPull = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pullDate) {
+      toast.error('Please select a starting date');
+      return;
+    }
+
+    setPullSubmitting(true);
+    try {
+      const res = await fetch('/api/settings/biometric/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commandType: 'PULL_SINCE',
+          targetDate: pullDate,
+        }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        toast.success(json.message || `Historical pull queued from ${pullDate}`);
+        await fetchCommands(true);
+      } else {
+        toast.error(json.message || 'Failed to queue historical pull');
+      }
+    } catch {
+      toast.error('Network error while queuing historical pull');
+    } finally {
+      setPullSubmitting(false);
+    }
+  };
+
   const apiEndpoint = data?.config?.syncEndpointUrl || '';
   const secretConfigured = data?.config?.secretConfigured ?? false;
   const secretPreview = data?.config?.secretPreview || null;
   const health = data?.device?.health || 'OFFLINE';
+  const todayDate = data?.stats?.todayDate || '';
 
   const generatedEnvBlock = `# ZKTeco K60 Biometric Bridge Configuration (School PC)
 DEVICE_IP=${ipAddress.trim() || '192.168.0.134'}
 DEVICE_PORT=${port.trim() || '4370'}
 POLL_INTERVAL_SEC=10
-HEARTBEAT_INTERVAL_SEC=120
+HEARTBEAT_INTERVAL_SEC=30
 SYNC_BATCH_SIZE=50
 
 # Live Cloud Sync Endpoint
@@ -173,6 +294,41 @@ ALLOW_EXTERNAL_API=true`;
             icon: <WifiOff className="w-5 h-5 text-rose-500" />,
           };
 
+  const renderCommandStatusBadge = (status: string) => {
+    switch (status) {
+      case 'PENDING':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+            <Clock className="w-3 h-3 animate-pulse" /> PENDING
+          </span>
+        );
+      case 'RUNNING':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+            <Loader2 className="w-3 h-3 animate-spin" /> RUNNING
+          </span>
+        );
+      case 'COMPLETED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+            <CheckCircle2 className="w-3 h-3" /> COMPLETED
+          </span>
+        );
+      case 'FAILED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+            <XCircle className="w-3 h-3" /> FAILED
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-600">
+            {status}
+          </span>
+        );
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -183,7 +339,7 @@ ALLOW_EXTERNAL_API=true`;
             ZKTeco K60 Biometric Device &amp; Live Sync Configuration
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Live heartbeat monitoring, cloud sync endpoint, and Windows PC bridge setup.
+            Live heartbeat monitoring, remote historical log pull, and Windows PC bridge setup.
           </p>
         </div>
 
@@ -260,8 +416,188 @@ ALLOW_EXTERNAL_API=true`;
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
-        {/* Left Column: Endpoint, Device Config & Setup Guide */}
+        {/* Left Column: Remote Historical Pull, Credentials, Device Config & Setup Guide */}
         <div className="lg:col-span-2 space-y-6">
+          {/* Remote Historical Pull (Admin Only) */}
+          {data?.canManage && (
+            <div className="bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-indigo-900/60 rounded-2xl p-6 shadow-sm space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <DownloadCloud className="w-4 h-4 text-indigo-600" />
+                    Remote Historical Pull (K60 Backfill)
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Queue a remote pull command directly to the school PC bridge — no AnyDesk or manual login needed. Duplicates are skipped safely.
+                  </p>
+                </div>
+                {activeCommand && renderCommandStatusBadge(activeCommand.status)}
+              </div>
+
+              {/* Active Command Live Progress */}
+              {activeCommand && (
+                <div
+                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+                    activeCommand.status === 'RUNNING'
+                      ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200'
+                      : 'bg-amber-50/70 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  {activeCommand.status === 'RUNNING' ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0 mt-0.5 text-indigo-600" />
+                  ) : (
+                    <Clock className="w-4 h-4 animate-pulse shrink-0 mt-0.5 text-amber-600" />
+                  )}
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">
+                      Command #{activeCommand.id}: Pulling K60 logs from{' '}
+                      <code className="font-mono">{activeCommand.targetDate}</code> (Asia/Dhaka)
+                    </p>
+                    <p className="text-[11px] opacity-85">
+                      {activeCommand.status === 'PENDING'
+                        ? 'Waiting for school PC bridge heartbeat (checks every 30 seconds)...'
+                        : 'Bridge is connected to K60 and uploading punches in 50-record batches...'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Pull Form */}
+              <form onSubmit={handleQueueHistoricalPull} className="space-y-3">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                  <div className="flex-1">
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                      Pull Logs From Date (Asia/Dhaka)
+                    </label>
+                    <input
+                      type="date"
+                      value={pullDate}
+                      max={todayDate || undefined}
+                      onChange={(e) => setPullDate(e.target.value)}
+                      required
+                      disabled={!!activeCommand || pullSubmitting}
+                      className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-slate-800 dark:text-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!!activeCommand || pullSubmitting || !pullDate}
+                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    {pullSubmitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <DownloadCloud className="w-4 h-4" />
+                    )}
+                    {activeCommand ? 'Pull In Progress...' : 'Pull from K60'}
+                  </button>
+                </div>
+
+                {/* Quick Presets */}
+                {todayDate && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="text-slate-400">Quick Select:</span>
+                    <button
+                      type="button"
+                      disabled={!!activeCommand}
+                      onClick={() => setPullDate(todayDate)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-300 font-medium disabled:opacity-50"
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!!activeCommand}
+                      onClick={() => setPullDate(shiftDateDays(todayDate, -7))}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-300 font-medium disabled:opacity-50"
+                    >
+                      Last 7 Days
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!!activeCommand}
+                      onClick={() => setPullDate(`${todayDate.slice(0, 8)}01`)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-300 font-medium disabled:opacity-50"
+                    >
+                      1st of This Month
+                    </button>
+                  </div>
+                )}
+
+                {health !== 'ONLINE' && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    Bridge currently shows <span className="font-semibold">{health}</span>. You can still queue a pull — it will run automatically as soon as the school PC connects.
+                  </p>
+                )}
+              </form>
+
+              {/* Recent Pull History */}
+              {commands.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-indigo-600" />
+                      Recent Remote Pull History
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => fetchCommands(true)}
+                      className="text-[11px] text-indigo-600 hover:text-indigo-700 font-medium"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-slate-100 dark:border-slate-800 text-slate-400">
+                          <th className="py-1.5 pr-3 font-medium">From Date</th>
+                          <th className="py-1.5 pr-3 font-medium">Status</th>
+                          <th className="py-1.5 pr-3 font-medium">Result (Fetched / New / Dup)</th>
+                          <th className="py-1.5 font-medium">Time (Dhaka)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                        {commands.slice(0, 6).map((cmd) => (
+                          <tr key={cmd.id}>
+                            <td className="py-2 pr-3 font-mono font-semibold text-slate-800 dark:text-slate-200">
+                              {cmd.targetDate}
+                            </td>
+                            <td className="py-2 pr-3">{renderCommandStatusBadge(cmd.status)}</td>
+                            <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
+                              {cmd.status === 'FAILED' ? (
+                                <span className="text-rose-600 dark:text-rose-400" title={cmd.errorMessage || ''}>
+                                  {cmd.errorMessage ? cmd.errorMessage.slice(0, 75) : 'Failed'}
+                                </span>
+                              ) : cmd.status === 'COMPLETED' ? (
+                                <span className="font-mono">
+                                  {cmd.totalFetched} fetched •{' '}
+                                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                    +{cmd.syncedCount} new
+                                  </span>{' '}
+                                  • {cmd.duplicateCount} dup
+                                  {cmd.unmappedCount > 0 ? ` • ${cmd.unmappedCount} unmapped` : ''}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">Waiting...</span>
+                              )}
+                            </td>
+                            <td className="py-2 font-mono text-slate-500 whitespace-nowrap">
+                              {cmd.completedAtDhaka || cmd.createdAtDhaka || '-'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Cloud Sync Credentials Card */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -462,7 +798,7 @@ ALLOW_EXTERNAL_API=true`;
             <p className="text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed">
               If the school internet goes down, the local bridge buffers every punch atomically in{' '}
               <code className="font-mono">offline_punches.json</code> and uploads them in exact chronological order once internet returns.
-              Composite database keys ensure replays never create duplicates.
+              Composite database keys ensure replays and remote backfills never create duplicates.
             </p>
           </div>
 
@@ -493,9 +829,9 @@ ALLOW_EXTERNAL_API=true`;
                 </span>
               </div>
               <div className="flex justify-between gap-2">
-                <span>Heartbeat Interval:</span>
+                <span>Heartbeat / Command Poll:</span>
                 <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                  Every {data?.config?.heartbeatIntervalSec || 120}s
+                  Every {data?.config?.heartbeatIntervalSec || 30}s
                 </span>
               </div>
               <div className="flex justify-between gap-2">

@@ -1,5 +1,5 @@
 /**
- * YWCA Nursery School - ZKTeco K60 Biometric Sync Bridge Agent (v2.0)
+ * YWCA Nursery School - ZKTeco K60 Biometric Sync Bridge Agent (v2.1)
  *
  * Runs on a school Windows PC connected to the same LAN / WiFi as the physical ZKTeco K60 device.
  * Polls the device for new attendance punches and securely syncs them to the Next.js Cloud API.
@@ -12,8 +12,10 @@
  *    and maintains strict chronological order.
  * 3. Chunked Batch Uploads: Splits large backlogs into manageable batches (default 50/request)
  *    to avoid HTTP timeouts on school broadband links.
- * 4. Cloud Heartbeat & LAN Health Monitoring: Reports bridge online status and K60 LAN reachability
- *    periodically so the cloud dashboard always knows whether the PC and device are healthy.
+ * 4. Cloud Heartbeat & Remote Command Queue (v2.1): Sends heartbeat every 30s, reports K60 LAN
+ *    reachability, picks up queued admin PULL_SINCE commands, locks normal 10s polling via
+ *    isCommandRunning to prevent port 4370 collisions, pulls logs without rolling back the live
+ *    checkpoint, and reports exact completion counts back to the cloud.
  * 5. Explicit External Endpoint Approval: Restricts to localhost by default; blocks non-localhost
  *    URLs unless ALLOW_EXTERNAL_API=true is explicitly configured.
  * 6. Fail-Safe Authentication: Requires BIOMETRIC_SYNC_SECRET from environment/.env (never prints secrets).
@@ -30,7 +32,7 @@ const ZKLib = require('node-zklib');
 const axios = require('axios');
 const fs = require('fs');
 
-const BRIDGE_VERSION = '2.0.0';
+const BRIDGE_VERSION = '2.1.0';
 const STATE_FILE = path.join(__dirname, 'bridge_state.json');
 const CACHE_FILE = path.join(__dirname, 'offline_punches.json');
 const LOGS_DIR = path.join(__dirname, 'logs');
@@ -198,7 +200,8 @@ function getBridgeConfig() {
     pollIntervalSec = Math.max(5, Math.round((parseInt(process.env.POLL_INTERVAL_MS, 10) || 10000) / 1000));
   }
 
-  const heartbeatIntervalSec = Math.max(30, parseInt(process.env.HEARTBEAT_INTERVAL_SEC || '120', 10) || 120);
+  // Default 30s heartbeat & remote command poll interval (minimum 15s)
+  const heartbeatIntervalSec = Math.max(15, parseInt(process.env.HEARTBEAT_INTERVAL_SEC || '30', 10) || 30);
   const syncBatchSize = Math.max(1, Math.min(200, parseInt(process.env.SYNC_BATCH_SIZE || '50', 10) || 50));
 
   return {
@@ -451,12 +454,41 @@ function saveOfflineCache(punches, filePath = CACHE_FILE) {
 }
 
 /**
+ * Helper to cleanly disconnect and destroy TCP/UDP sockets on a node-zklib instance.
+ */
+async function destroyZkSocket(zkInstance) {
+  if (!zkInstance) return;
+  try {
+    await zkInstance.disconnect();
+  } catch {}
+  try {
+    if (zkInstance.zklibTcp && zkInstance.zklibTcp.socket) {
+      zkInstance.zklibTcp.socket.destroy();
+      zkInstance.zklibTcp.socket = null;
+    }
+    if (zkInstance.zklibUdp && zkInstance.zklibUdp.socket) {
+      zkInstance.zklibUdp.socket.close();
+      zkInstance.zklibUdp.socket = null;
+    }
+  } catch {}
+}
+
+/**
  * Posts an array of punches to the Attendance Sync API in safe fixed-size chunks.
+ * Aggregates exact server-reported processed/duplicate/unmapped/quarantined counts.
  * Handles partial failures by isolating and returning only unprocessed/failed punches.
  */
 async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
   if (!punches || punches.length === 0) {
-    return { success: true, remainingPunches: [], syncedCount: 0 };
+    return {
+      success: true,
+      remainingPunches: [],
+      syncedCount: 0,
+      processedCount: 0,
+      duplicateCount: 0,
+      unmappedCount: 0,
+      quarantinedCount: 0,
+    };
   }
   const cfg = config || getBridgeConfig();
   const batchSize = cfg.syncBatchSize || 50;
@@ -464,6 +496,10 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
 
   const failedPunches = [];
   let syncedCount = 0;
+  let processedCount = 0;
+  let duplicateCount = 0;
+  let unmappedCount = 0;
+  let quarantinedCount = 0;
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
@@ -489,6 +525,10 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
 
       if (response.data && response.data.success) {
         const serverErrors = response.data.errors;
+        if (typeof response.data.processedCount === 'number') processedCount += response.data.processedCount;
+        if (typeof response.data.duplicateCount === 'number') duplicateCount += response.data.duplicateCount;
+        if (typeof response.data.unmappedCount === 'number') unmappedCount += response.data.unmappedCount;
+        if (typeof response.data.quarantinedCount === 'number') quarantinedCount += response.data.quarantinedCount;
 
         if (Array.isArray(serverErrors) && serverErrors.length > 0) {
           writeLogLine(
@@ -513,7 +553,6 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
       } else {
         writeLogLine('ERROR', `⚠️ Server returned error status${batchTag}: ${JSON.stringify(response.data)}`);
         failedPunches.push(...chunk);
-        // Preserve any subsequent unsent chunks as well
         for (let j = i + 1; j < chunks.length; j++) {
           failedPunches.push(...chunks[j]);
         }
@@ -522,6 +561,10 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
           partial: syncedCount > 0,
           remainingPunches: failedPunches,
           syncedCount,
+          processedCount,
+          duplicateCount,
+          unmappedCount,
+          quarantinedCount,
         };
       }
     } catch (error) {
@@ -536,6 +579,11 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
         partial: syncedCount > 0,
         remainingPunches: failedPunches,
         syncedCount,
+        processedCount,
+        duplicateCount,
+        unmappedCount,
+        quarantinedCount,
+        error: safeErr,
       };
     }
   }
@@ -546,15 +594,27 @@ async function sendPunchesToCloud(punches, config = null, httpClient = axios) {
       partial: syncedCount > 0,
       remainingPunches: failedPunches,
       syncedCount,
+      processedCount,
+      duplicateCount,
+      unmappedCount,
+      quarantinedCount,
     };
   }
 
-  return { success: true, remainingPunches: [], syncedCount };
+  return {
+    success: true,
+    remainingPunches: [],
+    syncedCount,
+    processedCount,
+    duplicateCount,
+    unmappedCount,
+    quarantinedCount,
+  };
 }
 
 /**
  * Sends a lightweight heartbeat to the cloud server so the Dashboard & Biometric Settings
- * reflect real-time bridge PC and K60 LAN health even when zero new punches occur.
+ * reflect real-time bridge PC and K60 LAN health, and returns any PENDING remote command.
  */
 async function sendHeartbeatToCloud(config, status = {}, httpClient = axios) {
   const cfg = config || getBridgeConfig();
@@ -579,18 +639,225 @@ async function sendHeartbeatToCloud(config, status = {}, httpClient = axios) {
     });
 
     if (response.data && response.data.success) {
+      const pendingCommand = response.data.pendingCommand || null;
       writeLogLine(
         'INFO',
-        `💓 Heartbeat OK (K60 LAN: ${payload.deviceReachable ? 'Reachable' : 'UNREACHABLE'}, Queue: ${payload.queueLength})`
+        `💓 Heartbeat OK (K60 LAN: ${payload.deviceReachable ? 'Reachable' : 'UNREACHABLE'}, Queue: ${payload.queueLength}${pendingCommand ? `, Pending Cmd #${pendingCommand.id}` : ''})`
       );
-      return { success: true, data: response.data };
+      return { success: true, data: response.data, pendingCommand };
     }
-    return { success: false, error: response.data?.message || 'Unknown heartbeat response' };
+    return { success: false, error: response.data?.message || 'Unknown heartbeat response', pendingCommand: null };
   } catch (error) {
     const safeErr = formatDiagnosticError(error, cfg.bridgeSecretToken);
     writeLogLine('WARN', `⚠️ Heartbeat failed (${safeErr})`);
+    return { success: false, error: safeErr, pendingCommand: null };
+  }
+}
+
+/**
+ * Reports lifecycle status (RUNNING / COMPLETED / FAILED) for a remote command back to the cloud server.
+ */
+async function reportCommandStatusToCloud(config, statusPayload, httpClient = axios) {
+  const cfg = config || getBridgeConfig();
+  const body = {
+    type: 'command_status',
+    commandId: statusPayload.commandId,
+    status: statusPayload.status,
+    totalFetched: statusPayload.totalFetched ?? 0,
+    syncedCount: statusPayload.syncedCount ?? 0,
+    duplicateCount: statusPayload.duplicateCount ?? 0,
+    unmappedCount: statusPayload.unmappedCount ?? 0,
+    quarantinedCount: statusPayload.quarantinedCount ?? 0,
+    errorMessage: statusPayload.errorMessage || null,
+    deviceIp: cfg.deviceIp,
+    devicePort: cfg.devicePort,
+    deviceReachable: statusPayload.deviceReachable !== false,
+  };
+
+  try {
+    const response = await httpClient.post(cfg.cloudApiUrl, body, {
+      headers: {
+        'Content-Type': 'application/json',
+        'x-bridge-token': cfg.bridgeSecretToken,
+      },
+      timeout: 15000,
+    });
+
+    if (response.data && response.data.success) {
+      writeLogLine('INFO', `📋 Command #${body.commandId} acknowledged as ${body.status}.`);
+      return { success: true, data: response.data };
+    }
+    return { success: false, error: response.data?.message || 'Failed to update command status' };
+  } catch (error) {
+    const safeErr = formatDiagnosticError(error, cfg.bridgeSecretToken);
+    writeLogLine('WARN', `⚠️ Failed to report Command #${body.commandId} (${body.status}): ${safeErr}`);
     return { success: false, error: safeErr };
   }
+}
+
+/**
+ * Executes a remote PULL_SINCE command queued from the live Admin Dashboard.
+ *
+ * Safety Guarantees:
+ * - Pulls logs from K60 filtered from targetDate 00:00:00+06:00 (Asia/Dhaka).
+ * - Immediately disconnects K60 socket before cloud batch upload so hardware is never held open.
+ * - Uploads in 50-punch batches via sendPunchesToCloud.
+ * - NEVER mutates the live bridge_state.json checkpoint backwards (only advances forward via callback).
+ * - Reports RUNNING -> COMPLETED / FAILED with exact counts back to the cloud API.
+ */
+async function executeRemoteCommand(command, config, options = {}) {
+  const cfg = config || getBridgeConfig();
+  const httpClient = options.httpClient || axios;
+  const createZkClient =
+    options.createZkClient || (() => new ZKLib(cfg.deviceIp, cfg.devicePort, 20000, 4000));
+  const onAdvanceCheckpoint = options.onAdvanceCheckpoint || null;
+
+  if (!command || !command.id) {
+    return { success: false, error: 'Invalid command object' };
+  }
+
+  const commandId = Number(command.id);
+  const commandType = String(command.commandType || '').trim().toUpperCase();
+  const targetDate = String(command.targetDate || '').trim();
+
+  if (commandType !== 'PULL_SINCE' || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+    const errMsg = `Unsupported command or invalid date: ${commandType} (${targetDate})`;
+    await reportCommandStatusToCloud(
+      cfg,
+      { commandId, status: 'FAILED', errorMessage: errMsg },
+      httpClient
+    );
+    return { success: false, error: errMsg };
+  }
+
+  const sinceMs = Date.parse(`${targetDate}T00:00:00+06:00`);
+  if (isNaN(sinceMs)) {
+    const errMsg = `Invalid targetDate timestamp: ${targetDate}`;
+    await reportCommandStatusToCloud(
+      cfg,
+      { commandId, status: 'FAILED', errorMessage: errMsg },
+      httpClient
+    );
+    return { success: false, error: errMsg };
+  }
+
+  writeLogLine('INFO', `🚀 Starting Remote Command #${commandId}: ${commandType} from ${targetDate} (+06:00)...`);
+
+  // Step 1: Acknowledge RUNNING
+  await reportCommandStatusToCloud(
+    cfg,
+    { commandId, status: 'RUNNING', totalFetched: 0, syncedCount: 0, duplicateCount: 0 },
+    httpClient
+  );
+
+  // Step 2: Pull logs from K60 and immediately release TCP port 4370
+  let zk = null;
+  let allRecords = [];
+  try {
+    zk = createZkClient();
+    await zk.createSocket();
+    const rawLogs = await zk.getAttendances();
+    allRecords = extractAttendanceRecords(rawLogs);
+  } catch (err) {
+    const diagMsg = formatDiagnosticError(err, cfg.bridgeSecretToken);
+    writeLogLine('ERROR', `❌ Remote Command #${commandId} failed reading K60: ${diagMsg}`);
+    await reportCommandStatusToCloud(
+      cfg,
+      {
+        commandId,
+        status: 'FAILED',
+        errorMessage: `K60 read failed: ${diagMsg}`,
+        deviceReachable: false,
+      },
+      httpClient
+    );
+    return { success: false, error: diagMsg };
+  } finally {
+    await destroyZkSocket(zk);
+    zk = null;
+  }
+
+  // Step 3: Filter records >= targetDate 00:00:00+06:00 (timezone-immune)
+  const filtered = [];
+  for (const item of allRecords) {
+    if (!item || !item.deviceUserId || !item.recordTime) continue;
+    const { dhakaIso, utcMs } = resolveRecordDhakaTimestamp(item.recordTime);
+    if (!isNaN(utcMs) && utcMs >= sinceMs) {
+      filtered.push({
+        userId: String(item.deviceUserId).trim(),
+        timestamp: dhakaIso,
+        verifyMode: 1,
+      });
+    }
+  }
+
+  const punchesPayload = deduplicateAndSortPunches(filtered);
+  writeLogLine(
+    'INFO',
+    `📦 Remote Command #${commandId}: Found ${punchesPayload.length} punch(es) from ${targetDate} onward (out of ${allRecords.length} on K60).`
+  );
+
+  // Step 4: Upload in fixed-size batches (default 50/request)
+  const uploadResult = await sendPunchesToCloud(punchesPayload, cfg, httpClient);
+
+  if (uploadResult.success) {
+    // Only advance live checkpoint FORWARD if pulled records contain a newer punch; NEVER roll backwards
+    if (typeof onAdvanceCheckpoint === 'function' && punchesPayload.length > 0) {
+      try {
+        onAdvanceCheckpoint(punchesPayload);
+      } catch {}
+    }
+
+    await reportCommandStatusToCloud(
+      cfg,
+      {
+        commandId,
+        status: 'COMPLETED',
+        totalFetched: punchesPayload.length,
+        syncedCount: uploadResult.processedCount,
+        duplicateCount: uploadResult.duplicateCount,
+        unmappedCount: uploadResult.unmappedCount,
+        quarantinedCount: uploadResult.quarantinedCount,
+        deviceReachable: true,
+      },
+      httpClient
+    );
+
+    writeLogLine(
+      'INFO',
+      `🎉 Remote Command #${commandId} COMPLETED (Fetched: ${punchesPayload.length}, New: ${uploadResult.processedCount}, Dup: ${uploadResult.duplicateCount}, Unmapped: ${uploadResult.unmappedCount}).`
+    );
+    return {
+      success: true,
+      totalFetched: punchesPayload.length,
+      syncedCount: uploadResult.processedCount,
+      duplicateCount: uploadResult.duplicateCount,
+      unmappedCount: uploadResult.unmappedCount,
+      quarantinedCount: uploadResult.quarantinedCount,
+    };
+  }
+
+  const failReason =
+    uploadResult.error ||
+    `Upload incomplete (${uploadResult.remainingPunches.length} of ${punchesPayload.length} punches failed).`;
+  await reportCommandStatusToCloud(
+    cfg,
+    {
+      commandId,
+      status: 'FAILED',
+      totalFetched: punchesPayload.length,
+      syncedCount: uploadResult.processedCount,
+      duplicateCount: uploadResult.duplicateCount,
+      unmappedCount: uploadResult.unmappedCount,
+      quarantinedCount: uploadResult.quarantinedCount,
+      errorMessage: failReason,
+      deviceReachable: true,
+    },
+    httpClient
+  );
+
+  writeLogLine('ERROR', `❌ Remote Command #${commandId} FAILED: ${failReason}`);
+  return { success: false, error: failReason };
 }
 
 // Concurrency lock for offline queue flushes
@@ -599,7 +866,6 @@ let isFlushingQueue = false;
 /**
  * Retries and flushes pending offline queue.
  * Returns true if the queue is empty or successfully uploaded; false if items remain.
- * Optional onFlushed callback receives the successfully flushed punches so checkpoint can advance.
  */
 async function flushOfflineQueue(config, onFlushed = null, httpClient = axios) {
   if (isFlushingQueue) return false;
@@ -665,7 +931,7 @@ async function runBridge(cliOptions = null) {
   writeLogLine('INFO', `   Host PC       : ${os.hostname()} (${os.platform()} ${os.release()})`);
   writeLogLine('INFO', `   Device Target : ${config.deviceIp}:${config.devicePort}`);
   writeLogLine('INFO', `   Sync Endpoint : ${config.cloudApiUrl} ${config.allowExternalApi ? '[EXTERNAL APPROVED]' : '[LOCAL ONLY]'}`);
-  writeLogLine('INFO', `   Poll / HB     : Every ${config.pollIntervalSec}s / Heartbeat ${config.heartbeatIntervalSec}s`);
+  writeLogLine('INFO', `   Poll / HB     : Every ${config.pollIntervalSec}s / Heartbeat & Cmd Poll ${config.heartbeatIntervalSec}s`);
   writeLogLine('INFO', `   Batch Size    : ${config.syncBatchSize} punches/request`);
   writeLogLine('INFO', '================================================================');
 
@@ -676,7 +942,6 @@ async function runBridge(cliOptions = null) {
   const sinceSpec = parseInitialSinceDate(opts.since || (!state ? config.initialSyncSince : null));
 
   if (opts.since && sinceSpec) {
-    // Explicit CLI --since flag overrides checkpoint intentionally for catch-up sync
     lastProcessedTime = sinceSpec.date;
     state = {
       ...(state || {}),
@@ -701,7 +966,6 @@ async function runBridge(cliOptions = null) {
     saveBridgeState(state, config.stateFile);
     writeLogLine('INFO', `🆕 Initialized new bridge state (INITIAL_SYNC_SINCE). Monitoring AFTER: ${state.lastProcessedIso}`);
   } else {
-    // Fresh start: Default to NOW to protect against unwanted historical log backfill
     lastProcessedTime = new Date();
     state = {
       lastProcessedIso: lastProcessedTime.toISOString(),
@@ -713,6 +977,9 @@ async function runBridge(cliOptions = null) {
     writeLogLine('INFO', `🆕 Initialized new bridge state. Monitoring punches created AFTER: ${state.lastProcessedIso}`);
   }
 
+  /**
+   * Advances checkpoint ONLY forward — NEVER rolls back lastProcessedTime.
+   */
   function advanceCheckpointFromPunches(flushedPunches) {
     if (!Array.isArray(flushedPunches) || flushedPunches.length === 0) return;
     const newest = flushedPunches[flushedPunches.length - 1];
@@ -730,59 +997,44 @@ async function runBridge(cliOptions = null) {
   await flushOfflineQueue(config, advanceCheckpointFromPunches);
 
   let isPolling = false;
+  let isCommandRunning = false;
   let isShuttingDown = false;
   let activeZk = null;
   let pollTimer = null;
   let lastHeartbeatSentMs = 0;
   let lastDeviceReachable = null;
 
-  async function destroyZkSocket(zkInstance) {
-    if (!zkInstance) return;
-    try {
-      await zkInstance.disconnect();
-    } catch {}
-    try {
-      if (zkInstance.zklibTcp && zkInstance.zklibTcp.socket) {
-        zkInstance.zklibTcp.socket.destroy();
-        zkInstance.zklibTcp.socket = null;
-      }
-      if (zkInstance.zklibUdp && zkInstance.zklibUdp.socket) {
-        zkInstance.zklibUdp.socket.close();
-        zkInstance.zklibUdp.socket = null;
-      }
-    } catch {}
-  }
-
-  async function maybeSendHeartbeat(deviceReachable) {
+  async function maybeSendHeartbeatAndGetCommand(deviceReachable) {
     const now = Date.now();
     const stateChanged = lastDeviceReachable !== null && lastDeviceReachable !== deviceReachable;
-    const intervalElapsed = lastHeartbeatSentMs === 0 || now - lastHeartbeatSentMs >= config.heartbeatIntervalSec * 1000;
+    const intervalElapsed =
+      lastHeartbeatSentMs === 0 || now - lastHeartbeatSentMs >= config.heartbeatIntervalSec * 1000;
 
+    let pendingCommand = null;
     if (stateChanged || intervalElapsed) {
       const queueLength = loadOfflineCache(config.cacheFile).length;
       const hb = await sendHeartbeatToCloud(config, { deviceReachable, queueLength });
       if (hb.success) {
         lastHeartbeatSentMs = now;
+        pendingCommand = hb.pendingCommand || null;
       }
     }
     lastDeviceReachable = deviceReachable;
+    return pendingCommand;
   }
 
   async function pollCycle() {
-    if (isPolling || isShuttingDown) return;
+    if (isPolling || isCommandRunning || isShuttingDown) return;
     isPolling = true;
     let zk = null;
     let deviceReachable = false;
-    let syncedToCloudThisCycle = false;
+    let commandToRun = null;
 
     try {
       // 1. In-loop auto-flush: Always attempt to flush any pending offline queue first
       const pendingBefore = loadOfflineCache(config.cacheFile);
       if (pendingBefore.length > 0) {
-        const flushed = await flushOfflineQueue(config, advanceCheckpointFromPunches);
-        if (flushed) {
-          syncedToCloudThisCycle = true;
-        }
+        await flushOfflineQueue(config, advanceCheckpointFromPunches);
       }
 
       // 2. Instantiate fresh ZKLib per polling cycle to guarantee clean socket lifecycle
@@ -810,7 +1062,6 @@ async function runBridge(cliOptions = null) {
       }
 
       if (newRecords.length > 0) {
-        // Sort ascending chronologically
         newRecords.sort((a, b) => a.utcMs - b.utcMs);
 
         const punchesPayload = newRecords.map((r) => ({
@@ -821,7 +1072,6 @@ async function runBridge(cliOptions = null) {
 
         const remainingQueue = loadOfflineCache(config.cacheFile);
         if (remainingQueue.length > 0) {
-          // Offline queue still pending -> append to preserve strict chronological order
           const combined = deduplicateAndSortPunches([...remainingQueue, ...punchesPayload]);
           saveOfflineCache(combined, config.cacheFile);
           writeLogLine('INFO', `📦 Appended ${punchesPayload.length} new punch(es) to offline queue (Total queued: ${combined.length}).`);
@@ -830,8 +1080,6 @@ async function runBridge(cliOptions = null) {
           const result = await sendPunchesToCloud(punchesPayload, config);
 
           if (result.success) {
-            syncedToCloudThisCycle = true;
-            lastHeartbeatSentMs = Date.now();
             advanceCheckpointFromPunches(punchesPayload);
           } else {
             saveOfflineCache(result.remainingPunches, config.cacheFile);
@@ -843,21 +1091,34 @@ async function runBridge(cliOptions = null) {
       const diagMsg = formatDiagnosticError(err, config.bridgeSecretToken);
       writeLogLine('WARN', `⚠️ Device poll error: ${diagMsg}`);
     } finally {
+      // Release K60 TCP port 4370 BEFORE heartbeat/command dispatch
       await destroyZkSocket(zk);
       activeZk = null;
       zk = null;
 
-      // Send heartbeat if due (or if K60 reachability just changed)
       if (!isShuttingDown) {
-        if (syncedToCloudThisCycle && deviceReachable) {
-          lastHeartbeatSentMs = Date.now();
-          lastDeviceReachable = true;
-        } else {
-          await maybeSendHeartbeat(deviceReachable);
+        commandToRun = await maybeSendHeartbeatAndGetCommand(deviceReachable);
+        if (commandToRun && !isCommandRunning) {
+          // Atomic handoff: acquire isCommandRunning lock BEFORE releasing isPolling
+          // so the 10s poll timer cannot enter port 4370 while remote pull runs!
+          isCommandRunning = true;
         }
       }
 
       isPolling = false;
+    }
+
+    // Step 3: Execute queued remote command under exclusive isCommandRunning lock
+    if (commandToRun && isCommandRunning && !isShuttingDown) {
+      try {
+        await executeRemoteCommand(commandToRun, config, {
+          onAdvanceCheckpoint: advanceCheckpointFromPunches,
+        });
+      } catch (cmdErr) {
+        writeLogLine('ERROR', `❌ Unhandled remote command error: ${formatDiagnosticError(cmdErr, config.bridgeSecretToken)}`);
+      } finally {
+        isCommandRunning = false;
+      }
     }
   }
 
@@ -885,9 +1146,7 @@ async function runBridge(cliOptions = null) {
     return;
   }
 
-  // Schedule recurring poll cycle safely
   pollTimer = setInterval(pollCycle, config.pollIntervalSec * 1000);
-  // Run first cycle immediately
   await pollCycle();
 }
 
@@ -907,8 +1166,11 @@ module.exports = {
   saveBridgeState,
   loadOfflineCache,
   saveOfflineCache,
+  destroyZkSocket,
   sendPunchesToCloud,
   sendHeartbeatToCloud,
+  reportCommandStatusToCloud,
+  executeRemoteCommand,
   flushOfflineQueue,
   isAttendanceLogDuplicateError,
 };

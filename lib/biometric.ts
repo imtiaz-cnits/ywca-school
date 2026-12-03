@@ -32,7 +32,8 @@ export interface EnrichedRecentPunch {
 }
 
 const DEFAULT_DEV_SYNC_SECRET = 'ywca_zkteco_k40_bridge_sync_token_secret_9988';
-const HEARTBEAT_ONLINE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes (bridge heartbeats every 2 minutes)
+const HEARTBEAT_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (bridge heartbeats every 30s)
+const STALE_COMMAND_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes auto-recovery for crashed mid-pull commands
 
 export function getBiometricSyncSecret(): string {
   return (process.env.BIOMETRIC_SYNC_SECRET || DEFAULT_DEV_SYNC_SECRET).trim();
@@ -105,6 +106,81 @@ export async function getOrCreatePrimaryBiometricDevice() {
   }
 
   return device;
+}
+
+/**
+ * Automatically expires any RUNNING bridge command stuck for > 15 minutes
+ * (e.g. school PC power outage mid-pull) so admins are never permanently blocked.
+ */
+export async function expireStaleRunningCommands(): Promise<number> {
+  try {
+    const cutoff = new Date(Date.now() - STALE_COMMAND_TIMEOUT_MS);
+    const result = await prisma.bridgeCommand.updateMany({
+      where: {
+        status: 'RUNNING',
+        updatedAt: { lt: cutoff },
+      },
+      data: {
+        status: 'FAILED',
+        completedAt: new Date(),
+        errorMessage: 'Timed out after 15 minutes without completion update (bridge PC disconnected mid-pull).',
+      },
+    });
+    return result.count;
+  } catch (err) {
+    console.error('Failed to expire stale bridge commands:', err);
+    return 0;
+  }
+}
+
+export function formatDhakaDateTime(dateInput?: Date | string | null): string | null {
+  if (!dateInput) return null;
+  try {
+    const info = getDhakaAttendanceInfo(dateInput);
+    return `${info.dateOnlyStr} • ${info.formattedTime12h}`;
+  } catch {
+    return null;
+  }
+}
+
+export function serializeBridgeCommand(cmd: {
+  id: number;
+  deviceId: number | null;
+  commandType: string;
+  targetDate: string;
+  status: string;
+  requestedBy: string | null;
+  totalFetched: number;
+  syncedCount: number;
+  duplicateCount: number;
+  unmappedCount: number;
+  quarantinedCount: number;
+  errorMessage: string | null;
+  startedAt: Date | null;
+  completedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}) {
+  return {
+    id: cmd.id,
+    deviceId: cmd.deviceId,
+    commandType: cmd.commandType,
+    targetDate: cmd.targetDate,
+    status: cmd.status,
+    requestedBy: cmd.requestedBy,
+    totalFetched: cmd.totalFetched,
+    syncedCount: cmd.syncedCount,
+    duplicateCount: cmd.duplicateCount,
+    unmappedCount: cmd.unmappedCount,
+    quarantinedCount: cmd.quarantinedCount,
+    errorMessage: cmd.errorMessage,
+    startedAt: cmd.startedAt ? cmd.startedAt.toISOString() : null,
+    completedAt: cmd.completedAt ? cmd.completedAt.toISOString() : null,
+    createdAt: cmd.createdAt.toISOString(),
+    createdAtDhaka: formatDhakaDateTime(cmd.createdAt),
+    startedAtDhaka: formatDhakaDateTime(cmd.startedAt),
+    completedAtDhaka: formatDhakaDateTime(cmd.completedAt),
+  };
 }
 
 export async function enrichRecentAttendanceLogs(

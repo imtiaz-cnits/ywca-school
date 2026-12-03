@@ -1,3 +1,4 @@
+import { expireStaleRunningCommands } from '@/lib/biometric';
 import prisma from '@/lib/prisma';
 import {
   evaluateLateness,
@@ -177,7 +178,79 @@ export async function POST(request: Request) {
 
     const body = await request.json();
 
-    // Handle lightweight Bridge Heartbeat (zero attendance mutations)
+    // Handle Bridge Remote Command Lifecycle Updates (RUNNING / COMPLETED / FAILED)
+    if (body && body.type === 'command_status') {
+      const commandId = Number(body.commandId);
+      const nextStatus = String(body.status || '').trim().toUpperCase();
+      const allowedStatuses = new Set(['RUNNING', 'COMPLETED', 'FAILED']);
+
+      if (!Number.isInteger(commandId) || commandId <= 0 || !allowedStatuses.has(nextStatus)) {
+        return NextResponse.json(
+          { success: false, message: 'Invalid commandId or status (must be RUNNING, COMPLETED, or FAILED).' },
+          { status: 400 }
+        );
+      }
+
+      const existingCmd = await prisma.bridgeCommand.findUnique({ where: { id: commandId } });
+      if (!existingCmd) {
+        return NextResponse.json({ success: false, message: `Bridge command #${commandId} not found.` }, { status: 404 });
+      }
+
+      const toSafeInt = (val: any, fallback: number) =>
+        typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : fallback;
+
+      const updateData: any = {
+        status: nextStatus,
+        totalFetched: toSafeInt(body.totalFetched, existingCmd.totalFetched),
+        syncedCount: toSafeInt(body.syncedCount, existingCmd.syncedCount),
+        duplicateCount: toSafeInt(body.duplicateCount, existingCmd.duplicateCount),
+        unmappedCount: toSafeInt(body.unmappedCount, existingCmd.unmappedCount),
+        quarantinedCount: toSafeInt(body.quarantinedCount, existingCmd.quarantinedCount),
+      };
+
+      if (nextStatus === 'RUNNING') {
+        updateData.startedAt = existingCmd.startedAt || new Date();
+        updateData.errorMessage = null;
+      } else if (nextStatus === 'COMPLETED') {
+        updateData.startedAt = existingCmd.startedAt || new Date();
+        updateData.completedAt = new Date();
+        updateData.errorMessage = null;
+      } else if (nextStatus === 'FAILED') {
+        updateData.startedAt = existingCmd.startedAt || new Date();
+        updateData.completedAt = new Date();
+        updateData.errorMessage = body.errorMessage
+          ? String(body.errorMessage).slice(0, 1000)
+          : 'Command execution failed on school PC bridge.';
+      }
+
+      const updatedCmd = await prisma.bridgeCommand.update({
+        where: { id: commandId },
+        data: updateData,
+      });
+
+      await touchBiometricDeviceHealth({
+        deviceIp: body.deviceIp,
+        devicePort: typeof body.devicePort === 'number' ? body.devicePort : undefined,
+        deviceReachable: nextStatus !== 'FAILED' || body.deviceReachable !== false,
+      });
+
+      return NextResponse.json({
+        success: true,
+        type: 'command_status',
+        message: `Command #${commandId} updated to ${nextStatus}.`,
+        command: {
+          id: updatedCmd.id,
+          status: updatedCmd.status,
+          totalFetched: updatedCmd.totalFetched,
+          syncedCount: updatedCmd.syncedCount,
+          duplicateCount: updatedCmd.duplicateCount,
+          unmappedCount: updatedCmd.unmappedCount,
+          quarantinedCount: updatedCmd.quarantinedCount,
+        },
+      });
+    }
+
+    // Handle lightweight Bridge Heartbeat (zero attendance mutations; returns any PENDING remote command)
     if (body && (body.type === 'heartbeat' || body.heartbeat === true)) {
       const updatedDevice = await touchBiometricDeviceHealth({
         deviceIp: body.deviceIp,
@@ -188,6 +261,26 @@ export async function POST(request: Request) {
         bridgeVersion: body.bridgeVersion,
       });
 
+      await expireStaleRunningCommands();
+
+      // Only dispatch a PENDING command if no command is currently RUNNING
+      let pendingCommand: { id: number; commandType: string; targetDate: string } | null = null;
+      const runningCmd = await prisma.bridgeCommand.findFirst({
+        where: { status: 'RUNNING' },
+        select: { id: true },
+      });
+
+      if (!runningCmd) {
+        const nextPending = await prisma.bridgeCommand.findFirst({
+          where: { status: 'PENDING' },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, commandType: true, targetDate: true },
+        });
+        if (nextPending) {
+          pendingCommand = nextPending;
+        }
+      }
+
       const dhakaNow = getDhakaAttendanceInfo(new Date());
       return NextResponse.json({
         success: true,
@@ -197,6 +290,7 @@ export async function POST(request: Request) {
           : 'Heartbeat recorded (Bridge and K60 device online).',
         serverTimeDhaka: `${dhakaNow.dateOnlyStr} ${dhakaNow.formattedTime12h}`,
         device: updatedDevice,
+        pendingCommand,
       });
     }
 

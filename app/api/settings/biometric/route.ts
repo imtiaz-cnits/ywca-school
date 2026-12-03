@@ -89,7 +89,7 @@ export async function GET(request: Request) {
         timezone: 'Asia/Dhaka (UTC+06:00)',
         staffCutoff: '08:30 AM (5 min grace -> 08:35 AM)',
         autoSmsEnabled: false,
-        heartbeatIntervalSec: 120,
+        heartbeatIntervalSec: 30,
       },
       stats: {
         todayDate: dhakaToday.dateOnlyStr,
