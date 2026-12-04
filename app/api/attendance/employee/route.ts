@@ -278,15 +278,15 @@ export async function GET(request: Request) {
       // Collect every active school date in the range that has at least 1 stored attendance,
       // raw biometric punch, or approved leave (excludes Fridays/holidays with zero activity).
       const activeDatesSet = new Set<string>([...storedAttDates, ...rawPunchDates, ...leaveDates]);
-      const sortedDatesDesc = Array.from(activeDatesSet).sort((a, b) => b.localeCompare(a));
-      activeDaysCount = sortedDatesDesc.length;
+      const sortedDatesAsc = Array.from(activeDatesSet).sort((a, b) => a.localeCompare(b));
+      activeDaysCount = sortedDatesAsc.length;
 
       // Sort employees by employeeCode ascending (natural numeric order)
       const sortedEmployees = [...employees].sort((a, b) =>
         (a.employeeCode || '').localeCompare(b.employeeCode || '', undefined, { numeric: true })
       );
 
-      for (const dateStr of sortedDatesDesc) {
+      for (const dateStr of sortedDatesAsc) {
         for (const emp of sortedEmployees) {
           report.push(buildRecord(emp, dateStr));
         }

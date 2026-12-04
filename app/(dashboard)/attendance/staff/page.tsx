@@ -19,7 +19,7 @@ import {
   UserX,
   X
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 
@@ -31,26 +31,42 @@ interface PrintSheetChunk<T> {
   isLast: boolean;
 }
 
-const PRINT_FIRST_PAGE_FINAL_MAX = 42; // Page 1 when also final page (Header + Summary + Rows + Signatures)
-const PRINT_FIRST_PAGE_MAX = 46;       // Page 1 when more pages follow (Header + Summary + Rows)
-const PRINT_NEXT_PAGE_MAX = 54;        // Continuation pages (Table Header + Rows)
-const PRINT_LAST_PAGE_MAX = 50;        // Final continuation page (Table Header + Rows + Signatures)
-const PRINT_MIN_CARRYOVER_ROWS = 4;    // Move last few rows + signatures to next page if room is tight
+interface PrintPageLimits {
+  firstPageFinalMax: number;
+  firstPageMax: number;
+  nextPageMax: number;
+  lastPageMax: number;
+}
 
-function paginatePrintRows<T>(rows: T[]): PrintSheetChunk<T>[] {
+// Calibrated defaults for A4 portrait (288mm printable height, 10px page margin, text-[10px] py-0.5 rows)
+// Automatically refined at runtime via live DOM measurement on the user's browser/font.
+const DEFAULT_PRINT_LIMITS: PrintPageLimits = {
+  firstPageFinalMax: 47,
+  firstPageMax: 51,
+  nextPageMax: 59,
+  lastPageMax: 55,
+};
+
+const PRINT_PAGE_NUMBER_PX = 16;
+
+const PRINT_MIN_CARRYOVER_ROWS = 3;
+
+function paginatePrintRows<T>(rows: T[], limits: PrintPageLimits = DEFAULT_PRINT_LIMITS): PrintSheetChunk<T>[] {
+  const { firstPageFinalMax, firstPageMax, nextPageMax, lastPageMax } = limits;
+
   if (rows.length === 0) {
     return [{ pageNumber: 1, startIndex: 0, rows: [], isFirst: true, isLast: true }];
   }
 
-  if (rows.length <= PRINT_FIRST_PAGE_FINAL_MAX) {
+  if (rows.length <= firstPageFinalMax) {
     return [{ pageNumber: 1, startIndex: 0, rows, isFirst: true, isLast: true }];
   }
 
   const sheets: PrintSheetChunk<T>[] = [];
   let cursor = 0;
 
-  let firstCount = PRINT_FIRST_PAGE_MAX;
-  if (rows.length <= PRINT_FIRST_PAGE_MAX) {
+  let firstCount = firstPageMax;
+  if (rows.length <= firstPageMax) {
     firstCount = Math.max(1, rows.length - PRINT_MIN_CARRYOVER_ROWS);
   }
   sheets.push({
@@ -66,7 +82,7 @@ function paginatePrintRows<T>(rows: T[]): PrintSheetChunk<T>[] {
     const remaining = rows.length - cursor;
     const pageNumber = sheets.length + 1;
 
-    if (remaining <= PRINT_LAST_PAGE_MAX) {
+    if (remaining <= lastPageMax) {
       sheets.push({
         pageNumber,
         startIndex: cursor,
@@ -75,7 +91,7 @@ function paginatePrintRows<T>(rows: T[]): PrintSheetChunk<T>[] {
         isLast: true,
       });
       cursor = rows.length;
-    } else if (remaining <= PRINT_NEXT_PAGE_MAX) {
+    } else if (remaining <= nextPageMax) {
       const take = Math.max(1, remaining - PRINT_MIN_CARRYOVER_ROWS);
       sheets.push({
         pageNumber,
@@ -89,11 +105,11 @@ function paginatePrintRows<T>(rows: T[]): PrintSheetChunk<T>[] {
       sheets.push({
         pageNumber,
         startIndex: cursor,
-        rows: rows.slice(cursor, cursor + PRINT_NEXT_PAGE_MAX),
+        rows: rows.slice(cursor, cursor + nextPageMax),
         isFirst: false,
         isLast: false,
       });
-      cursor += PRINT_NEXT_PAGE_MAX;
+      cursor += nextPageMax;
     }
   }
 
@@ -163,6 +179,14 @@ export default function StaffAttendancePage() {
   // Web View Print Preview Modal State
   const [showPrintPreview, setShowPrintPreview] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const [printLimits, setPrintLimits] = useState<PrintPageLimits>(DEFAULT_PRINT_LIMITS);
+
+  // Off-screen measurement refs to compute exact A4 row capacity for current browser/font
+  const sheetRulerRef = useRef<HTMLDivElement | null>(null);
+  const firstHeaderMeasureRef = useRef<HTMLDivElement | null>(null);
+  const theadMeasureRef = useRef<HTMLTableSectionElement | null>(null);
+  const tbodyMeasureRef = useRef<HTMLTableSectionElement | null>(null);
+  const sigMeasureRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -332,7 +356,52 @@ export default function StaffAttendancePage() {
     }, 150);
   };
 
-  const printSheets = useMemo(() => paginatePrintRows(filteredReport), [filteredReport]);
+  // Measure exact rendered A4 page height, header, 10-row pitch, and signature height dynamically
+  useEffect(() => {
+    if (!mounted) return;
+
+    const measure = () => {
+      const sheetPx = sheetRulerRef.current?.getBoundingClientRect().height || 0;
+      const headerPx = firstHeaderMeasureRef.current?.getBoundingClientRect().height || 0;
+      const theadPx = theadMeasureRef.current?.getBoundingClientRect().height || 0;
+      const sampleRowsPx = tbodyMeasureRef.current?.getBoundingClientRect().height || 0;
+      const sigPx = sigMeasureRef.current?.getBoundingClientRect().height || 0;
+      const rowPx = sampleRowsPx / 10;
+
+      if (sheetPx < 700 || rowPx < 10 || theadPx < 10) return;
+
+      // 6px / 8px buffer + compact bottom-right page-number strip inside 288mm (safely inside 297mm - 20px A4 printable box)
+      const firstPageMax = Math.max(20, Math.floor((sheetPx - headerPx - theadPx - PRINT_PAGE_NUMBER_PX - 6) / rowPx));
+      const firstPageFinalMax = Math.max(16, Math.floor((sheetPx - headerPx - theadPx - sigPx - PRINT_PAGE_NUMBER_PX - 8) / rowPx));
+      const nextPageMax = Math.max(25, Math.floor((sheetPx - theadPx - PRINT_PAGE_NUMBER_PX - 6) / rowPx));
+      const lastPageMax = Math.max(20, Math.floor((sheetPx - theadPx - sigPx - PRINT_PAGE_NUMBER_PX - 8) / rowPx));
+
+      setPrintLimits((prev) =>
+        prev.firstPageMax === firstPageMax &&
+        prev.firstPageFinalMax === firstPageFinalMax &&
+        prev.nextPageMax === nextPageMax &&
+        prev.lastPageMax === lastPageMax
+          ? prev
+          : { firstPageMax, firstPageFinalMax, nextPageMax, lastPageMax }
+      );
+    };
+
+    const rafId = requestAnimationFrame(measure);
+    let cancelled = false;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!cancelled) requestAnimationFrame(measure);
+      });
+    }
+    window.addEventListener('beforeprint', measure);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('beforeprint', measure);
+    };
+  }, [mounted, isRange, displayDateText, showPrintPreview]);
+
+  const printSheets = useMemo(() => paginatePrintRows(filteredReport, printLimits), [filteredReport, printLimits]);
 
   const renderPrintSheetContent = (sheet: PrintSheetChunk<any>, isPreview: boolean) => (
     <>
@@ -418,7 +487,7 @@ export default function StaffAttendancePage() {
         {/* Tabular Attendance Register (Exact original table width, columns & font sizes) */}
         <table className="w-full text-left text-xs border border-slate-900 border-collapse bg-white">
           <thead>
-            <tr className="text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-white">
+            <tr className="print-register-thead-row text-slate-950 font-bold uppercase text-[9px] tracking-wider border-b border-slate-900 bg-slate-100 [&>th]:bg-slate-100">
               <th className="py-1 px-1 border-r border-slate-900 text-center w-8">SL</th>
               {isRange && (
                 <th className="py-1 px-1.5 border-r border-slate-900 whitespace-nowrap w-22">Date</th>
@@ -501,9 +570,9 @@ export default function StaffAttendancePage() {
         </table>
       </div>
 
-      {/* Signatures ONLY — pinned to exact bottom of the final page */}
+      {/* Signatures ONLY — pinned to exact bottom of the final page with guaranteed signature room */}
       {sheet.isLast && (
-        <div className="w-full print-footer-anchor mt-auto pt-4 pb-0 mb-0">
+        <div className="w-full print-footer-anchor mt-auto pt-10 pb-0 mb-0">
           <div className="flex items-end justify-between text-center text-xs pb-0 mb-0">
             <div className="w-48">
               <div className="border-t border-slate-900 pt-1 font-bold text-slate-950 text-[11px]">
@@ -523,6 +592,15 @@ export default function StaffAttendancePage() {
           </div>
         </div>
       )}
+
+      {/* Compact Bottom-Right Page Number on Every Page */}
+      <div
+        className={`w-full shrink-0 text-right text-[9px] leading-none font-mono text-slate-600 ${
+          sheet.isLast ? 'pt-1.5' : 'mt-auto pt-1'
+        }`}
+      >
+        Page {sheet.pageNumber}
+      </div>
     </>
   );
 
@@ -1089,8 +1167,134 @@ export default function StaffAttendancePage() {
         document.body
       )}
 
+      {/* Hidden Off-Screen A4 Measurement Probe (screen-only, zero visual impact) */}
+      {mounted && createPortal(
+        <div
+          aria-hidden="true"
+          className="no-print fixed top-0 left-0 w-[204mm] -z-50 pointer-events-none invisible overflow-hidden text-xs font-sans"
+        >
+          <div ref={sheetRulerRef} style={{ height: '288mm' }} />
+          <div ref={firstHeaderMeasureRef} className="w-full flow-root">
+            <div className="border-b-2 border-slate-900 pb-2 mb-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-12 h-12" />
+                  <div>
+                    <h1 className="text-lg font-black uppercase tracking-wide leading-tight">
+                      Young Women&apos;s Christian Association (YWCA), Pabna
+                    </h1>
+                    <p className="text-[11px] font-medium">
+                      Mission House, Dakshin Raghabpur, Pabna, Bangladesh
+                    </p>
+                    <p className="text-[9px] mt-0.5">
+                      Phone: 01717644822, 02588845479 • Email: ywca.pabna@yahoo.com
+                    </p>
+                  </div>
+                </div>
+                <div className="text-right">
+                  <span className="inline-block px-2 py-0.5 border border-slate-900 text-[10px] font-bold uppercase tracking-wider rounded">
+                    Official Report
+                  </span>
+                  <p className="text-[9px] font-mono mt-0.5">Printed: 03/12/2026 03:40 PM</p>
+                </div>
+              </div>
+              <div className="mt-1.5 pt-1.5 border-t border-slate-300 flex items-center justify-between text-xs">
+                <h2 className="text-[11px] font-extrabold uppercase tracking-wider">
+                  {isRange
+                    ? 'Teachers & Staff Attendance Register (Date Range)'
+                    : 'Daily Teachers & Staff Attendance Register'}
+                </h2>
+                <div className="text-[11px]">
+                  <span>Date: <strong>{displayDateText || '01 Nov 2026 to 30 Nov 2026'}</strong></span>
+                </div>
+              </div>
+            </div>
+            <div className="mb-2">
+              <table className="w-full text-xs border border-slate-900 text-center border-collapse">
+                <thead>
+                  <tr className="font-bold uppercase text-[9px] tracking-wider border-b border-slate-900">
+                    <th className="py-0.5 px-1 border-r border-slate-900">
+                      {isRange ? 'Total Records' : 'Total Staff'}
+                    </th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Present</th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Late</th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Under Review</th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Absent</th>
+                    <th className="py-0.5 px-1 border-r border-slate-900">Excused</th>
+                    <th className="py-0.5 px-1">Attendance Rate</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="font-bold text-[11px]">
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">841</td>
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">444</td>
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">120</td>
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">0</td>
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">277</td>
+                    <td className="py-0.5 px-1 border-r border-slate-900 font-mono">0</td>
+                    <td className="py-0.5 px-1 font-mono font-extrabold">67%</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <table className="w-full text-left text-xs border border-slate-900 border-collapse">
+            <thead ref={theadMeasureRef}>
+              <tr className="font-bold uppercase text-[9px] tracking-wider border-b border-slate-900">
+                <th className="py-1 px-1 border-r border-slate-900 text-center w-8">SL</th>
+                {isRange && (
+                  <th className="py-1 px-1.5 border-r border-slate-900 whitespace-nowrap w-22">Date</th>
+                )}
+                <th className="py-1 px-1.5 border-r border-slate-900 w-18">Code</th>
+                <th className="py-1 px-2.5 border-r border-slate-900">Staff Name</th>
+                <th className="py-1 px-2 border-r border-slate-900">Designation</th>
+                <th className="py-1 px-1.5 border-r border-slate-900 text-center w-14">Type</th>
+                <th className="py-1 px-2 border-r border-slate-900 text-center w-20">In-Time</th>
+                <th className="py-1 px-2 border-r border-slate-900 text-center w-20">Out-Time</th>
+                <th className="py-1 px-2 border-r border-slate-900 text-center w-20">Leave Type</th>
+                <th className="py-1 px-2 text-center w-22">Status</th>
+              </tr>
+            </thead>
+            <tbody ref={tbodyMeasureRef}>
+              {Array.from({ length: 10 }).map((_, i) => (
+                <tr key={i} className="border-b border-slate-800 text-[10px] leading-tight">
+                  <td className="py-0.5 px-1 border-r border-slate-800 text-center font-mono text-[10px] whitespace-nowrap">{i + 1}</td>
+                  {isRange && (
+                    <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono text-[10px] whitespace-nowrap">30 Nov 2026</td>
+                  )}
+                  <td className="py-0.5 px-1.5 border-r border-slate-800 font-mono font-semibold text-[10px] whitespace-nowrap">STF-002</td>
+                  <td className="py-0.5 px-2.5 border-r border-slate-800 font-bold whitespace-nowrap">Sample Staff Name</td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 whitespace-nowrap">Teacher</td>
+                  <td className="py-0.5 px-1.5 border-r border-slate-800 text-center text-[9px] font-semibold uppercase whitespace-nowrap">TEACHER</td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-center font-mono font-semibold text-[10px] whitespace-nowrap">08:30 AM</td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-center font-mono font-semibold text-[10px] whitespace-nowrap">02:00 PM</td>
+                  <td className="py-0.5 px-2 border-r border-slate-800 text-center font-semibold text-[10px] whitespace-nowrap">-</td>
+                  <td className="py-0.5 px-2 text-center font-bold text-[10px] uppercase whitespace-nowrap">PRESENT</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div ref={sigMeasureRef} className="w-full pt-10 pb-0 mb-0">
+            <div className="flex items-end justify-between text-center text-xs pb-0 mb-0">
+              <div className="w-48">
+                <div className="border-t border-slate-900 pt-1 font-bold text-[11px]">Prepared By</div>
+              </div>
+              <div className="w-48">
+                <div className="border-t border-slate-900 pt-1 font-bold text-[11px]">Checked By</div>
+              </div>
+              <div className="w-48">
+                <div className="border-t border-slate-900 pt-1 font-bold text-[11px]">Approved By</div>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
       {/* Print View: Explicit Paginated A4 Sheets for window.print() */}
-      <div className="hidden print:block w-full m-0 p-0 text-slate-950 bg-white">
+      <div className="hidden print:block w-full m-0 p-0 text-slate-950 bg-white text-xs font-sans">
         {printSheets.map((sheet) => (
           <section
             key={`print-sheet-${sheet.pageNumber}`}
